@@ -7,7 +7,7 @@ actions!(
     [
         // 全体
         CommandPalette, GoToFolder, ToggleSidebar, ShowExplorer, ShowFavorites, ShowSearch,
-        TogglePreview, OpenSettings, NewWindow, Quit,
+        TogglePreview, ToggleTheme, OpenSettings, NewWindow, Quit,
         // タブ・グループ
         NewTab, CloseTab, ReopenClosedTab, NextTab, PrevTab, SplitRight, SplitDown,
         FocusGroup1, FocusGroup2, FocusGroup3, FocusGroup4,
@@ -91,6 +91,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-alt-n", NewFile, ws),
         KeyBinding::new("ctrl-shift-c", CopyPath, list),
         KeyBinding::new("alt-enter", Properties, list),
+        // キー表示には後に書いた方が使われる。
+        KeyBinding::new("menu", ContextMenu, list),
         KeyBinding::new("shift-f10", ContextMenu, list),
         // パレット
         KeyBinding::new("up", PaletteUp, pal),
@@ -108,6 +110,7 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("cmd_show_favorites", ShowFavorites.boxed_clone()),
         ("cmd_show_search", ShowSearch.boxed_clone()),
         ("cmd_toggle_preview", TogglePreview.boxed_clone()),
+        ("cmd_toggle_theme", ToggleTheme.boxed_clone()),
         ("cmd_open_settings", OpenSettings.boxed_clone()),
         ("cmd_new_window", NewWindow.boxed_clone()),
         ("cmd_new_tab", NewTab.boxed_clone()),

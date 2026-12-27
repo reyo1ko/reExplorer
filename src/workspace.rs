@@ -2,16 +2,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, Pixels, Point, Subscription, Task, Window,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, ScrollHandle, Subscription, Task, Window,
 };
 
 use crate::actions::*;
 use crate::fs::{self, Entry, SortKey};
 use crate::i18n::t;
+use crate::menu::ContextMenuState;
 use crate::palette::{Palette, PaletteMode};
 use crate::preview::PreviewState;
 use crate::settings::{Session, SessionGroup, Settings};
@@ -19,6 +19,9 @@ use crate::shell::{self, FileOp};
 use crate::sidebar::{SearchState, TreeState};
 use crate::tab::Tab;
 use crate::text_input::{InputEvent, TextInput};
+
+/// 画面を分割できる数。
+pub const MAX_GROUPS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SidebarView {
@@ -32,27 +35,33 @@ pub struct Group {
     pub active: usize,
     pub weight: f32,
     pub focus: FocusHandle,
+    pub tab_scroll: ScrollHandle,
+    /// 最後にスクロール位置を合わせたときの状態（タブ id、見出し、タブの数、幅）。
+    shown_tab: (u64, String, usize, i32),
 }
 
 impl Group {
+    fn new(tabs: Vec<Tab>, weight: f32, cx: &App) -> Self {
+        let (focus, tab_scroll) = (cx.focus_handle(), ScrollHandle::new());
+        Self { tabs, active: 0, weight, focus, tab_scroll, shown_tab: Default::default() }
+    }
+
+    /// 選択中のタブが隠れていたら、見える位置までタブ列をスクロールする。
+    /// 選択やタブの数、幅が変わったときだけ動かし、手でスクロールした位置は保つ。
+    pub fn reveal_active_tab(&mut self, width: f32) {
+        let now = (self.tab().id, self.tab().title(), self.tabs.len(), width.round() as i32);
+        if self.shown_tab != now {
+            self.shown_tab = now;
+            self.tab_scroll.scroll_to_item(self.active);
+        }
+    }
+
     pub fn tab(&self) -> &Tab {
         &self.tabs[self.active]
     }
     pub fn tab_mut(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
     }
-}
-
-pub type MenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
-
-pub struct MenuItem {
-    pub label: String,
-    pub action: MenuAction,
-}
-
-pub struct ContextMenuState {
-    pub position: Point<Pixels>,
-    pub items: Vec<MenuItem>,
 }
 
 pub struct RenameState {
@@ -125,6 +134,8 @@ impl Workspace {
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.refresh_visible_tabs(cx);
+                } else if this.menu.take().is_some() {
+                    cx.notify();
                 }
             }),
         ];
@@ -168,7 +179,7 @@ impl Workspace {
             if tabs.is_empty() {
                 continue;
             }
-            let mut group = Group { tabs: Vec::new(), active: 0, weight: g.weight.max(0.1), focus: cx.focus_handle() };
+            let mut group = Group::new(Vec::new(), g.weight.max(0.1), cx);
             for p in tabs {
                 let id = ws.alloc_id();
                 group.tabs.push(Tab::new(id, p));
@@ -179,7 +190,7 @@ impl Workspace {
         if ws.groups.is_empty() {
             let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
             let id = ws.alloc_id();
-            ws.groups.push(Group { tabs: vec![Tab::new(id, home)], active: 0, weight: 1.0, focus: cx.focus_handle() });
+            ws.groups.push(Group::new(vec![Tab::new(id, home)], 1.0, cx));
         }
         ws.active_group = session.active_group.min(ws.groups.len() - 1);
         for gi in 0..ws.groups.len() {
@@ -411,16 +422,21 @@ impl Workspace {
     }
 
     pub fn split(&mut self, vertical: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.groups.len() >= 4 {
+        let path = self.tab().path.clone();
+        self.split_with(path, vertical, window, cx);
+    }
+
+    /// 新しいグループを作り、`path` を開く。
+    pub fn split_with(&mut self, path: PathBuf, vertical: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.groups.len() >= MAX_GROUPS {
             return;
         }
         if self.groups.len() == 1 {
             self.vertical_split = vertical;
         }
-        let path = self.tab().path.clone();
         let id = self.alloc_id();
         let at = self.active_group + 1;
-        let group = Group { tabs: vec![Tab::new(id, path)], active: 0, weight: 1.0, focus: cx.focus_handle() };
+        let group = Group::new(vec![Tab::new(id, path)], 1.0, cx);
         self.groups.insert(at, group);
         for g in &mut self.groups {
             g.weight = 1.0;
@@ -788,9 +804,29 @@ impl Workspace {
     pub fn toggle_preview(&mut self, _: &TogglePreview, _: &mut Window, cx: &mut Context<Self>) {
         self.settings.preview_visible = !self.settings.preview_visible;
         self.settings.save();
+        self.close_office_preview(cx);
         self.preview = PreviewState::default();
         self.update_preview(cx);
         cx.notify();
+    }
+    /// 白と黒の配色を切り替える。開いているすべてのウィンドウに反映する。
+    pub fn toggle_theme(&mut self, _: &ToggleTheme, window: &mut Window, cx: &mut Context<Self>) {
+        let value = if crate::theme::is_dark() { "light" } else { "dark" };
+        crate::theme::apply(value);
+        self.settings.theme = value.into();
+        self.settings.save();
+        shell::sync_title_bar(window);
+        let current = window.window_handle();
+        for other in cx.windows().into_iter().filter(|w| *w != current) {
+            if let Some(other) = other.downcast::<Workspace>() {
+                let _ = other.update(cx, |ws, window, _| {
+                    // ほかのウィンドウが設定を保存したときに、元の配色へ戻さないようにする。
+                    ws.settings.theme = value.into();
+                    shell::sync_title_bar(window);
+                });
+            }
+        }
+        cx.refresh_windows();
     }
     pub fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
         self.settings.save();
@@ -913,10 +949,14 @@ impl Workspace {
         cx.notify();
     }
     pub fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_cursor(-1, false, cx);
+        if !self.move_menu_highlight(-1, cx) {
+            self.move_cursor(-1, false, cx);
+        }
     }
     pub fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_cursor(1, false, cx);
+        if !self.move_menu_highlight(1, cx) {
+            self.move_cursor(1, false, cx);
+        }
     }
     pub fn select_page_up(&mut self, _: &SelectPageUp, _: &mut Window, cx: &mut Context<Self>) {
         self.move_cursor(-20, false, cx);
@@ -966,6 +1006,9 @@ impl Workspace {
         cx.notify();
     }
     pub fn open_selected(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.run_highlighted_menu_item(window, cx) {
+            return;
+        }
         let entries: Vec<Entry> = self.tab().selected_entries().into_iter().cloned().collect();
         if let [single] = entries.as_slice() {
             self.open_entry(single, window, cx);
@@ -1076,6 +1119,6 @@ impl Workspace {
         self.add_favorite(p, cx);
     }
     pub fn context_menu_action(&mut self, _: &ContextMenu, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_shell_menu(window, cx);
+        self.open_menu_from_keyboard(window, cx);
     }
 }

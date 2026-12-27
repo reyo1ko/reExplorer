@@ -1,13 +1,14 @@
-//! プレビューパネル（画像・テキスト・フォルダ・その他の情報）。
+//! プレビューパネル（画像・テキスト・Office・フォルダ・その他の情報）。
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use gpui::{AnyElement, Context, ObjectFit, Task, div, img, prelude::*, px};
+use gpui::{AnyElement, Context, ObjectFit, Task, Window, div, img, prelude::*, px};
 
 use crate::fs::{self, Entry};
 use crate::i18n::t;
 use crate::icons::{self, Kind};
+use crate::office::{self, OfficeDoc, OfficeEngine};
 use crate::theme::theme;
 use crate::workspace::{ResizeKind, Workspace};
 
@@ -22,6 +23,7 @@ pub enum PreviewContent {
     Image(PathBuf),
     Text { text: String, truncated: bool },
     Folder { count: usize, names: Vec<String> },
+    Office(OfficeDoc),
     Info,
     Unsupported,
 }
@@ -30,7 +32,8 @@ pub enum PreviewContent {
 pub struct PreviewState {
     pub entry: Option<Entry>,
     pub content: PreviewContent,
-    task: Option<Task<()>>,
+    pub task: Option<Task<()>>,
+    pub office: Option<OfficeEngine>,
 }
 
 fn decode_text(bytes: &[u8]) -> Option<String> {
@@ -104,6 +107,7 @@ impl Workspace {
         if same {
             return;
         }
+        self.close_office_preview(cx);
         self.preview.entry = entry.clone();
         let Some(entry) = entry else {
             self.preview.content = PreviewContent::None;
@@ -112,6 +116,10 @@ impl Workspace {
         };
         if entry.is_drive {
             self.preview.content = PreviewContent::Info;
+            return;
+        }
+        if office::is_office(&entry) {
+            self.start_office_preview(&entry, cx);
             return;
         }
         self.preview.content = PreviewContent::Loading;
@@ -128,7 +136,7 @@ impl Workspace {
         }));
     }
 
-    pub fn render_preview(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_preview(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let th = theme();
         let fmt = self.settings.date_format.clone();
         let header = self.preview.entry.as_ref().map(|e| {
@@ -162,6 +170,7 @@ impl Workspace {
         let body: AnyElement = match &self.preview.content {
             PreviewContent::None => muted(t("preview_none")),
             PreviewContent::Loading => muted(t("loading")),
+            PreviewContent::Office(_) => self.render_office_preview(window, cx),
             PreviewContent::Info => div().into_any_element(),
             PreviewContent::Unsupported => muted(t("preview_binary")),
             PreviewContent::Image(p) => div()

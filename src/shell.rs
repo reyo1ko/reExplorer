@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, anyhow};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::DataExchange::{
@@ -33,6 +34,20 @@ pub fn hwnd_of(window: &gpui::Window) -> Option<isize> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
         _ => None,
+    }
+}
+
+/// タイトルバーの明暗を、OS の設定ではなくアプリのテーマに合わせる。
+pub fn sync_title_bar(window: &gpui::Window) {
+    let Some(raw) = hwnd_of(window) else { return };
+    let dark = i32::from(crate::theme::is_dark());
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd(Some(raw)),
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
     }
 }
 
@@ -250,6 +265,11 @@ pub fn clipboard_set_files(owner: Option<isize>, paths: &[PathBuf], cut: bool) -
 }
 
 /// クリップボードのファイル一覧と「切り取り」かどうか。
+/// 貼り付けられるファイルがクリップボードにあるか。
+pub fn clipboard_has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
+}
+
 pub fn clipboard_get_files(owner: Option<isize>) -> Option<(Vec<PathBuf>, bool)> {
     unsafe {
         if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() {

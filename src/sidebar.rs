@@ -18,7 +18,8 @@ use crate::icons;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::theme;
 use crate::ui::{icon, tooltip};
-use crate::workspace::{MenuItem, SidebarView, Workspace};
+use crate::menu::MenuItem;
+use crate::workspace::{SidebarView, Workspace};
 
 const ROW_H: f32 = 22.0;
 const SEARCH_LIMIT: usize = 5000;
@@ -425,37 +426,25 @@ impl Workspace {
     fn favorite_menu(&mut self, i: usize, path: PathBuf, pos: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
         let p_open = path.clone();
         let items = vec![
-            MenuItem {
-                label: t("menu_open_new_tab").into(),
-                action: Rc::new(move |this, w, cx| this.open_in_new_tab(p_open.clone(), true, w, cx)),
-            },
-            MenuItem {
-                label: t("menu_move_up").into(),
-                action: Rc::new(move |this, _, _| {
+            MenuItem::new(t("menu_open_new_tab"), move |this, w, cx| this.open_in_new_tab(p_open.clone(), true, w, cx)),
+            MenuItem::new(t("menu_move_up"), move |this, _, _| {
                     if i > 0 {
                         this.settings.favorites.swap(i, i - 1);
                         this.settings.save();
                     }
                 }),
-            },
-            MenuItem {
-                label: t("menu_move_down").into(),
-                action: Rc::new(move |this, _, _| {
+            MenuItem::new(t("menu_move_down"), move |this, _, _| {
                     if i + 1 < this.settings.favorites.len() {
                         this.settings.favorites.swap(i, i + 1);
                         this.settings.save();
                     }
                 }),
-            },
-            MenuItem {
-                label: t("menu_remove").into(),
-                action: Rc::new(move |this, _, _| {
+            MenuItem::new(t("menu_remove"), move |this, _, _| {
                     if i < this.settings.favorites.len() {
                         this.settings.favorites.remove(i);
                         this.settings.save();
                     }
                 }),
-            },
         ];
         self.open_menu(pos, items, cx);
     }

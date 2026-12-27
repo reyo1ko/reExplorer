@@ -1,12 +1,10 @@
 //! Workspace の描画：アクティビティバー、エディタグループ（タブ・ナビゲーション・一覧）、
-//! ステータスバー、コンテキストメニュー。
-
-use std::rc::Rc;
+//! ステータスバー。
 
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, Context, CursorStyle, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, SharedString, Svg,
-    Window, anchored, deferred, div, prelude::*, px, relative, svg, uniform_list,
+    Window, div, prelude::*, px, relative, svg, uniform_list,
 };
 
 use crate::fs::{self, SortKey};
@@ -14,9 +12,10 @@ use crate::i18n::t;
 use crate::icons;
 use crate::text_input::TextInput;
 use crate::theme::theme;
-use crate::workspace::{ContextMenuState, MenuItem, Resize, ResizeKind, SidebarView, Workspace};
+use crate::menu::MenuItem;
+use crate::workspace::{MAX_GROUPS, Resize, ResizeKind, SidebarView, Workspace};
 
-const ROW_H: f32 = 22.0;
+pub const ROW_H: f32 = 22.0;
 const ACTIVITY_W: f32 = 48.0;
 
 pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
@@ -51,6 +50,8 @@ pub fn input_box(input: Entity<TextInput>, large: bool) -> AnyElement {
     div()
         .flex()
         .items_center()
+        .w_full()
+        .min_w_0()
         .h(px(if large { 30. } else { 26. }))
         .px_2()
         .bg(th.input_bg)
@@ -79,7 +80,7 @@ pub fn resize_handle(id: &'static str, kind: ResizeKind, horizontal: bool, cx: &
         .into_any_element()
 }
 
-fn icon_button(id: impl Into<SharedString>, name: &str, enabled: bool) -> gpui::Stateful<gpui::Div> {
+pub fn icon_button(id: impl Into<SharedString>, name: &str, enabled: bool) -> gpui::Stateful<gpui::Div> {
     let th = theme();
     div()
         .id(id.into())
@@ -93,7 +94,52 @@ fn icon_button(id: impl Into<SharedString>, name: &str, enabled: bool) -> gpui::
         .child(icon(name, 16., if enabled { th.fg } else { th.fg_muted.opacity(0.5) }))
 }
 
+/// 名前以外の列のうち、表示するもの。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Columns {
+    modified: bool,
+    kind: bool,
+    size: bool,
+}
+
+impl Columns {
+    /// 一覧の幅に入る列を選ぶ。名前に `MIN_NAME_W` を残せないときは、種類、更新日時、サイズの順に隠す。
+    fn for_width(width: f32) -> Self {
+        let rest = width - MIN_NAME_W;
+        Self {
+            size: rest >= COL_SIZE_W,
+            modified: rest >= COL_SIZE_W + COL_MODIFIED_W,
+            kind: rest >= COL_SIZE_W + COL_MODIFIED_W + COL_KIND_W,
+        }
+    }
+}
+
+const MIN_NAME_W: f32 = 180.;
+const COL_MODIFIED_W: f32 = 140.;
+const COL_KIND_W: f32 = 130.;
+const COL_SIZE_W: f32 = 90.;
+
 impl Workspace {
+    /// サイドバーとプレビューを除いた、一覧全体の幅。
+    fn groups_width(&self, window: &Window) -> f32 {
+        let mut w = f32::from(window.viewport_size().width) - ACTIVITY_W;
+        if self.settings.sidebar_visible {
+            w -= self.settings.sidebar_width;
+        }
+        if self.settings.preview_visible {
+            w -= self.settings.preview_width;
+        }
+        w
+    }
+
+    fn group_width(&self, gi: usize, window: &Window) -> f32 {
+        let mut w = self.groups_width(window);
+        if !self.vertical_split {
+            w *= self.groups[gi].weight / self.groups.iter().map(|g| g.weight).sum::<f32>();
+        }
+        w
+    }
+
     // ------------------------------------------------------------------
     // リサイズ
 
@@ -127,14 +173,7 @@ impl Workspace {
                 let (pos, total_px) = if self.vertical_split {
                     (f32::from(ev.position.y), f32::from(vp.height) - 60.)
                 } else {
-                    let mut w = f32::from(vp.width) - ACTIVITY_W;
-                    if self.settings.sidebar_visible {
-                        w -= self.settings.sidebar_width;
-                    }
-                    if self.settings.preview_visible {
-                        w -= self.settings.preview_width;
-                    }
-                    (f32::from(ev.position.x), w)
+                    (f32::from(ev.position.x), self.groups_width(window))
                 };
                 let total_weight: f32 = self.groups.iter().map(|g| g.weight).sum();
                 let d = (pos - r.start) / total_px.max(1.) * total_weight;
@@ -155,78 +194,15 @@ impl Workspace {
     }
 
     // ------------------------------------------------------------------
-    // コンテキストメニュー（アプリ内）
-
-    pub fn open_menu(&mut self, position: Point<Pixels>, items: Vec<MenuItem>, cx: &mut Context<Self>) {
-        self.menu = Some(ContextMenuState { position, items });
-        cx.notify();
-    }
-
-    fn render_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.menu.as_ref()?;
-        let th = theme();
-        let items: Vec<AnyElement> = menu
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| {
-                let action = item.action.clone();
-                div()
-                    .id(SharedString::from(format!("menu-{i}")))
-                    .px_3()
-                    .h(px(26.))
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .text_color(th.fg)
-                    .hover(|d| d.bg(th.selection))
-                    .child(item.label.clone())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.menu = None;
-                            action(this, window, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        Some(
-            deferred(
-                anchored().position(menu.position).snap_to_window_with_margin(px(8.)).child(
-                    div()
-                        .min_w(px(180.))
-                        .p_1()
-                        .flex()
-                        .flex_col()
-                        .bg(th.menu_bg)
-                        .border_1()
-                        .border_color(th.input_border)
-                        .rounded_md()
-                        .shadow_lg()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.menu = None;
-                            cx.notify();
-                        }))
-                        .children(items),
-                ),
-            )
-            .with_priority(1)
-            .into_any_element(),
-        )
-    }
+    // タブの右クリックメニュー（部品は menu.rs）
 
     fn tab_menu(&mut self, gi: usize, ix: usize, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let path = self.groups[gi].tabs[ix].path.clone();
         let p_copy = path.clone();
         let p_fav = path.clone();
         let items = vec![
-            MenuItem { label: t("menu_close").into(), action: Rc::new(move |this, w, cx| this.close_tab_at(gi, ix, w, cx)) },
-            MenuItem {
-                label: t("menu_close_others").into(),
-                action: Rc::new(move |this, w, cx| {
+            MenuItem::new(t("menu_close"), move |this, w, cx| this.close_tab_at(gi, ix, w, cx)),
+            MenuItem::new(t("menu_close_others"), move |this, w, cx| {
                     let keep = this.groups[gi].tabs.remove(ix);
                     for tab in this.groups[gi].tabs.drain(..) {
                         this.closed_tabs.push(tab.path);
@@ -234,10 +210,7 @@ impl Workspace {
                     this.groups[gi].tabs.push(keep);
                     this.activate_tab(gi, 0, w, cx);
                 }),
-            },
-            MenuItem {
-                label: t("menu_close_right").into(),
-                action: Rc::new(move |this, w, cx| {
+            MenuItem::new(t("menu_close_right"), move |this, w, cx| {
                     let removed: Vec<_> = this.groups[gi].tabs.drain(ix + 1..).collect();
                     for tab in removed {
                         this.closed_tabs.push(tab.path);
@@ -245,19 +218,12 @@ impl Workspace {
                     let active = this.groups[gi].active.min(ix);
                     this.activate_tab(gi, active, w, cx);
                 }),
-            },
-            MenuItem {
-                label: t("menu_copy_path").into(),
-                action: Rc::new(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(p_copy.to_string_lossy().into_owned()))),
-            },
-            MenuItem { label: t("menu_add_favorite").into(), action: Rc::new(move |this, _, cx| this.add_favorite(p_fav.clone(), cx)) },
-            MenuItem {
-                label: t("menu_split_right").into(),
-                action: Rc::new(move |this, w, cx| {
+            MenuItem::new(t("menu_copy_path"), move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(p_copy.to_string_lossy().into_owned()))),
+            MenuItem::new(t("menu_add_favorite"), move |this, _, cx| this.add_favorite(p_fav.clone(), cx)),
+            MenuItem::new(t("menu_split_right"), move |this, w, cx| {
                     this.activate_tab(gi, ix, w, cx);
                     this.split(false, w, cx);
                 }),
-            },
         ];
         self.open_menu(pos, items, cx);
     }
@@ -317,25 +283,21 @@ impl Workspace {
                     .cursor_pointer()
                     .tooltip(tooltip(t("settings")))
                     .child(icon("gear", 24., th.activity_fg))
-                    .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                         let pos = ev.position();
+                        let keys = |action: &dyn gpui::Action| this.shortcut_text(action, window);
                         let items = vec![
-                            MenuItem {
-                                label: t("cmd_palette").into(),
-                                action: Rc::new(|this, w, cx| this.open_palette(crate::palette::PaletteMode::Commands, w, cx)),
-                            },
-                            MenuItem {
-                                label: t("cmd_open_settings").into(),
-                                action: Rc::new(|this, w, cx| this.open_settings(&crate::actions::OpenSettings, w, cx)),
-                            },
-                            MenuItem {
-                                label: t("cmd_toggle_hidden").into(),
-                                action: Rc::new(|this, w, cx| this.toggle_hidden(&crate::actions::ToggleHidden, w, cx)),
-                            },
-                            MenuItem {
-                                label: t("cmd_toggle_preview").into(),
-                                action: Rc::new(|this, w, cx| this.toggle_preview(&crate::actions::TogglePreview, w, cx)),
-                            },
+                            MenuItem::new(t("cmd_palette"), |this, w, cx| this.open_palette(crate::palette::PaletteMode::Commands, w, cx)),
+                            MenuItem::new(t("cmd_open_settings"), |this, w, cx| this.open_settings(&crate::actions::OpenSettings, w, cx)),
+                            MenuItem::new(t("menu_dark_theme"), |this, w, cx| this.toggle_theme(&crate::actions::ToggleTheme, w, cx))
+                                .switch(crate::theme::is_dark())
+                                .separated(),
+                            MenuItem::new(t("menu_show_hidden"), |this, w, cx| this.toggle_hidden(&crate::actions::ToggleHidden, w, cx))
+                                .hint(keys(&crate::actions::ToggleHidden))
+                                .switch(this.settings.show_hidden),
+                            MenuItem::new(t("menu_preview_panel"), |this, w, cx| this.toggle_preview(&crate::actions::TogglePreview, w, cx))
+                                .hint(keys(&crate::actions::TogglePreview))
+                                .switch(this.settings.preview_visible),
                         ];
                         this.open_menu(pos, items, cx);
                     })),
@@ -371,7 +333,7 @@ impl Workspace {
                 children.push(
                     div()
                         .flex_none()
-                        .bg(th.border)
+                        .bg(th.tab_border)
                         .when(vertical, |d| d.h(px(1.)).w_full())
                         .when(!vertical, |d| d.w(px(1.)).h_full())
                         .child(
@@ -412,7 +374,7 @@ impl Workspace {
             .flex_col()
             .size_full()
             .bg(th.bg)
-            .child(self.render_tab_bar(gi, cx))
+            .child(self.render_tab_bar(gi, window, cx))
             .child(self.render_nav_bar(gi, window, cx))
             .when(is_active_group && self.groups[gi].tab().filter_open, |d| {
                 d.child(
@@ -424,12 +386,14 @@ impl Workspace {
                         .child(input_box(self.filter_input.clone(), false)),
                 )
             })
-            .child(self.render_list(gi, focus, cx))
+            .child(self.render_list(gi, focus, window, cx))
             .into_any_element()
     }
 
-    fn render_tab_bar(&mut self, gi: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tab_bar(&mut self, gi: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let th = theme();
+        let width = self.group_width(gi, window);
+        self.groups[gi].reveal_active_tab(width);
         let group = &self.groups[gi];
         let is_active_group = gi == self.active_group;
         let tabs: Vec<AnyElement> = group
@@ -453,9 +417,9 @@ impl Workspace {
                     .pr_1()
                     .max_w(px(220.))
                     .border_r_1()
-                    .border_color(th.border)
+                    .border_color(th.tab_border)
                     .when(active, |d| {
-                        d.bg(th.tab_active_bg).text_color(th.fg).border_t_1().border_color(if is_active_group { th.accent } else { th.border })
+                        d.bg(th.tab_active_bg).text_color(th.fg).border_t_1().border_color(if is_active_group { th.accent } else { th.tab_border })
                     })
                     .when(!active, |d| d.text_color(th.tab_inactive_fg).hover(|d| d.bg(th.hover)))
                     .tooltip(tooltip(tip))
@@ -502,11 +466,11 @@ impl Workspace {
             .flex()
             .bg(th.tab_bar_bg)
             .border_b_1()
-            .border_color(th.border)
-            .child(div().id(SharedString::from(format!("tabs-{gi}"))).flex().flex_1().min_w_0().overflow_x_scroll().children(tabs))
+            .border_color(th.tab_border)
+            .child(div().id(SharedString::from(format!("tabs-{gi}"))).flex().flex_1().min_w_0().overflow_x_scroll().track_scroll(&group.tab_scroll).children(tabs))
             .child(
                 div().flex().items_center().px_1().child(
-                    icon_button(format!("split-btn-{gi}"), "split", self.groups.len() < 4)
+                    icon_button(format!("split-btn-{gi}"), "split", self.groups.len() < MAX_GROUPS)
                         .tooltip(tooltip(t("cmd_split_right")))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.active_group = gi;
@@ -595,6 +559,8 @@ impl Workspace {
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         this.active_group = gi;
                         this.begin_address_edit(window, cx);
+                        // 押した場所の既定の動作で、入力欄からフォーカスが外れるのを防ぐ。
+                        window.prevent_default();
                     }),
                 )
                 .children(crumbs)
@@ -638,10 +604,11 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_column_header(&mut self, gi: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_column_header(&mut self, gi: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let th = theme();
         let tab = self.groups[gi].tab();
         let (sort, asc) = (tab.sort, tab.ascending);
+        let show = Columns::for_width(self.group_width(gi, window));
         let col = |id: &'static str, label: &'static str, key: SortKey, width: Option<f32>, right: bool, cx: &mut Context<Self>| {
             let arrow = if sort == key { if asc { " ▲" } else { " ▼" } } else { "" };
             div()
@@ -669,15 +636,15 @@ impl Workspace {
             .border_b_1()
             .border_color(th.border)
             .child(col("col-name", "col_name", SortKey::Name, None, false, cx).pl(px(34.)))
-            .child(col("col-mod", "col_modified", SortKey::Modified, Some(140.), false, cx))
-            .child(col("col-kind", "col_kind", SortKey::Kind, Some(130.), false, cx))
-            .child(col("col-size", "col_size", SortKey::Size, Some(90.), true, cx))
+            .children(show.modified.then(|| col("col-mod", "col_modified", SortKey::Modified, Some(COL_MODIFIED_W), false, cx)))
+            .children(show.kind.then(|| col("col-kind", "col_kind", SortKey::Kind, Some(COL_KIND_W), false, cx)))
+            .children(show.size.then(|| col("col-size", "col_size", SortKey::Size, Some(COL_SIZE_W), true, cx)))
             .into_any_element()
     }
 
-    fn render_list(&mut self, gi: usize, focus: FocusHandle, cx: &mut Context<Self>) -> AnyElement {
+    fn render_list(&mut self, gi: usize, focus: FocusHandle, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let th = theme();
-        let header = self.render_column_header(gi, cx);
+        let header = self.render_column_header(gi, window, cx);
         let tab = self.groups[gi].tab();
         let count = tab.visible.len();
         let scroll = tab.scroll.clone();
@@ -710,7 +677,7 @@ impl Workspace {
             .text_size(px(13.))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
                 let m = &ev.keystroke.modifiers;
-                if m.control || m.alt || m.platform || this.rename.is_some() {
+                if m.control || m.alt || m.platform || this.rename.is_some() || this.menu.is_some() {
                     return;
                 }
                 if let Some(ch) = ev.keystroke.key_char.as_deref()
@@ -731,6 +698,15 @@ impl Workspace {
                     this.groups[gi].tab_mut().selected.clear();
                     window.focus(&this.groups[gi].focus, cx);
                     cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.active_group = gi;
+                    this.groups[gi].tab_mut().selected.clear();
+                    window.focus(&this.groups[gi].focus, cx);
+                    this.open_folder_menu(ev.position, window, cx);
                 }),
             )
             .child(header)
@@ -760,6 +736,7 @@ impl Workspace {
     fn render_rows(&mut self, gi: usize, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let th = theme();
         let fmt = self.settings.date_format.clone();
+        let show = Columns::for_width(self.group_width(gi, window));
         let group = &self.groups[gi];
         let focused = group.focus.is_focused(window) || (gi == self.active_group && self.rename.is_some());
         let tab = group.tab();
@@ -802,16 +779,18 @@ impl Workspace {
                         )
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.active_group = gi;
                                 let tab = this.groups[gi].tab_mut();
-                                if !tab.selected.contains(&vi) {
+                                if tab.selected.contains(&vi) {
+                                    tab.cursor = Some(vi);
+                                } else {
                                     tab.select_only(vi);
                                 }
                                 window.focus(&this.groups[gi].focus, cx);
-                                cx.notify();
-                                this.show_shell_menu(window, cx);
+                                this.after_selection(cx);
+                                this.open_file_menu(ev.position, window, cx);
                             }),
                         )
                         .child(
@@ -826,26 +805,28 @@ impl Workspace {
                                 .child(gpui::svg().path(ic).size(px(16.)).flex_none().text_color(color))
                                 .child(name),
                         )
-                        .child(
+                        .children(show.modified.then(|| {
                             div()
-                                .w(px(140.))
+                                .w(px(COL_MODIFIED_W))
                                 .flex_none()
                                 .px_2()
                                 .truncate()
                                 .text_color(th.fg_muted)
-                                .child(fs::format_time(e.modified, &fmt)),
-                        )
-                        .child(div().w(px(130.)).flex_none().px_2().truncate().text_color(th.fg_muted).child(icons::kind_label(e)))
-                        .child(
+                                .child(fs::format_time(e.modified, &fmt))
+                        }))
+                        .children(show.kind.then(|| {
+                            div().w(px(COL_KIND_W)).flex_none().px_2().truncate().text_color(th.fg_muted).child(icons::kind_label(e))
+                        }))
+                        .children(show.size.then(|| {
                             div()
-                                .w(px(90.))
+                                .w(px(COL_SIZE_W))
                                 .flex_none()
                                 .px_2()
                                 .flex()
                                 .justify_end()
                                 .text_color(th.fg_muted)
-                                .child(if e.is_dir { String::new() } else { fs::format_size(e.size) }),
-                        )
+                                .child(if e.is_dir { String::new() } else { fs::format_size(e.size) })
+                        }))
                         .into_any_element(),
                 )
             })
@@ -925,13 +906,13 @@ impl Render for Workspace {
         };
         let sidebar_handle = sidebar.as_ref().map(|_| resize_handle("sidebar-resize", ResizeKind::Sidebar, true, cx));
         let groups = self.render_groups(window, cx);
-        let preview = if self.settings.preview_visible { Some(self.render_preview(cx)) } else { None };
+        let preview = if self.settings.preview_visible { Some(self.render_preview(window, cx)) } else { None };
         let status = self.render_status_bar();
         if std::mem::take(&mut self.focus_rename) && self.rename.is_some() {
             window.focus(&self.rename_input.read(cx).focus_handle(cx), cx);
         }
         let palette = self.render_palette(cx);
-        let menu = self.render_menu(cx);
+        let menu = self.render_menu(window, cx);
 
         div()
             .id("workspace")
@@ -953,6 +934,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_favorites))
             .on_action(cx.listener(Self::show_search))
             .on_action(cx.listener(Self::toggle_preview))
+            .on_action(cx.listener(Self::toggle_theme))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::new_window))
             .on_action(cx.listener(Self::quit))
@@ -1018,5 +1000,22 @@ impl Render for Workspace {
             .child(status)
             .children(palette)
             .children(menu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Columns;
+
+    #[test]
+    fn narrow_list_hides_columns() {
+        let shown = |w: f32| {
+            let c = Columns::for_width(w);
+            (c.modified, c.kind, c.size)
+        };
+        assert_eq!(shown(900.), (true, true, true));
+        assert_eq!(shown(450.), (true, false, true));
+        assert_eq!(shown(300.), (false, false, true));
+        assert_eq!(shown(200.), (false, false, false));
     }
 }

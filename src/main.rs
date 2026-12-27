@@ -7,7 +7,9 @@ mod actions;
 mod fs;
 mod i18n;
 mod icons;
+mod menu;
 mod palette;
+mod office;
 mod preview;
 mod settings;
 mod shell;
@@ -18,8 +20,10 @@ mod theme;
 mod ui;
 mod workspace;
 
-use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
-use gpui_platform::application;
+use std::rc::Rc;
+
+use gpui::{App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
+use gpui_platform_windows::WindowsPlatform;
 
 use settings::{Session, Settings};
 use workspace::Workspace;
@@ -40,6 +44,18 @@ pub fn open_main_window(restore: bool, cx: &mut App) {
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
+        shell::sync_title_bar(window);
+        // OS の明暗が切り替わると、gpui はこの通知の後でタイトルバーを変える。
+        // その処理が済んでから設定し直すため、別のタスクに回す。
+        window
+            .observe_window_appearance(|window, cx| {
+                window
+                    .spawn(cx, async move |cx| {
+                        let _ = cx.update(|window, _| shell::sync_title_bar(window));
+                    })
+                    .detach();
+            })
+            .detach();
         let view = cx.new(|cx| Workspace::new(restore, window, cx));
         let weak = view.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -56,10 +72,11 @@ pub fn open_main_window(restore: bool, cx: &mut App) {
 fn main() {
     let settings = Settings::load();
     i18n::set_language(&settings.language);
-    theme::init(&settings.theme);
+    theme::apply(&settings.theme);
     shell::ensure_com();
 
-    application().with_assets(icons::Assets).run(|cx: &mut App| {
+    let platform = WindowsPlatform::new(false).expect("画面の初期化に失敗しました");
+    Application::with_platform(Rc::new(platform)).with_assets(icons::Assets).run(|cx: &mut App| {
         text_input::bind_keys(cx);
         actions::bind_keys(cx);
         cx.on_window_closed(|cx, _| {

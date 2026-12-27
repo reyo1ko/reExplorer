@@ -10,6 +10,14 @@ $name = "reExplorer-$version-windows-x64"
 cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw "ビルドに失敗しました" }
 
+# エクスプローラーは同じ場所の exe のアイコンを覚えていて、作り直しても古い絵を出すことがある。変わったことを知らせる。
+$shell = Add-Type -PassThru -Namespace Dist -Name Shell -MemberDefinition @'
+[DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+public static extern void SHChangeNotify(int id, uint flags, string path, IntPtr unused);
+'@
+$shell::SHChangeNotify(0x2000, 0x1005, (Resolve-Path target\release\reExplorer.exe).Path, [IntPtr]::Zero)  # SHCNE_UPDATEITEM
+$shell::SHChangeNotify(0x08000000, 0x1000, $null, [IntPtr]::Zero)  # SHCNE_ASSOCCHANGED(アイコンの読み直し)
+
 $stage = "dist\$name"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null

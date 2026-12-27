@@ -16,9 +16,10 @@ VS Code のような画面構成（アクティビティバー・サイドバー
 - パンくずリスト / パスの直接入力（`%USERPROFILE%` などを展開）
 - コマンドパレット（Ctrl+Shift+P）とフォルダへ移動（Ctrl+P）
 - Windows 標準のコピー・移動・ごみ箱・元に戻す、Explorer とのクリップボード相互運用
-- 右クリックで Windows のシェルコンテキストメニュー
-- プレビューパネル（画像・テキスト・フォルダの中身）
-- ダーク / ライトテーマ、日本語 / 英語 UI、セッション復元
+- 右クリックメニュー（項目の上 / 何もない場所）。「その他のオプション」から Windows のシェルメニューも開ける
+- プレビューパネル（画像・テキスト・Excel / PowerPoint・フォルダの中身）
+- xlsx / pptx を [reOfficePeak](https://github.com/reyo1ko/reOfficePeak) で開く（右クリックの「Office Peek で開く」）
+- ライト（既定） / ダークテーマ（左下の歯車から切り替え）、日本語 / 英語 UI、セッション復元
 
 詳しくは [docs/reExplorer-spec.md](docs/reExplorer-spec.md) を参照してください。
 
@@ -31,7 +32,11 @@ VS Code のような画面構成（アクティビティバー・サイドバー
 
 最新の stable Rust（gpui は最新 stable を前提にしています）と MSVC ビルドツールが必要です。
 
+Excel / PowerPoint の描画は [reOfficePeak](https://github.com/reyo1ko/reOfficePeak) の `crates/office-render` を使います。
+このフォルダの隣に `re-office-peak` という名前で置いてください。
+
 ```powershell
+git clone https://github.com/reyo1ko/reOfficePeak ..\re-office-peak
 rustup update stable
 cargo build --release
 ```
@@ -66,14 +71,19 @@ cargo run -p icongen
 `%APPDATA%\reExplorer\settings.json`（exe と同じフォルダに `portable.txt` を置くとポータブルモード）。
 Ctrl+, で開けます。
 
+「Office Peek で開く」は、`reExplorer.exe` と同じフォルダの `office-peek.exe` を使います。
+別の場所にあるときは、最初に選んだ場所を `office_peek_path` に覚えます。
+
 ## 構成
 
 - `src/main.rs` 起動、キー割り当て、窓の生成
 - `src/workspace.rs` 状態と操作（コマンド・ファイル操作・セッション）
 - `src/ui.rs` 画面の描画（アクティビティバー・タブ・一覧・ステータスバー）
 - `src/sidebar.rs` / `src/palette.rs` / `src/preview.rs` サイドバー、コマンドパレット、プレビュー
+- `src/office.rs` Excel / PowerPoint のプレビューと、Office Peek の起動
+- `src/menu.rs` 右クリックメニュー
 - `src/fs.rs` 読み込みと並べ替え、`src/shell.rs` Windows シェルとの連携
-- `tools/icongen/` アプリアイコンを Rust のコードで描くツール
+- `tools/icongen/` アプリアイコンを Rust のコードで描くツール（右下の印は [reBrand](https://github.com/reyo1ko/reBrand) の `re-badge.svg`）
 - `build.rs` アイコンを exe に埋め込む
 - `scripts/make_dist.ps1` 配布用 zip の作成
 - `docs/reExplorer-spec.md` 仕様書

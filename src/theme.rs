@@ -1,6 +1,7 @@
 //! 配色（VS Code の Dark Modern / Light Modern に近いもの）。
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{Hsla, rgb};
 
@@ -13,6 +14,8 @@ pub struct Theme {
     pub activity_active: Hsla,
     pub tab_bar_bg: Hsla,
     pub tab_active_bg: Hsla,
+    /// タブどうしと、分割した画面の境界。
+    pub tab_border: Hsla,
     pub tab_inactive_fg: Hsla,
     pub status_bg: Hsla,
     pub status_fg: Hsla,
@@ -50,6 +53,7 @@ fn dark() -> Theme {
         activity_active: c(0xd7d7d7),
         tab_bar_bg: c(0x181818),
         tab_active_bg: c(0x1f1f1f),
+        tab_border: c(0x3c3c3c),
         tab_inactive_fg: c(0x9d9d9d),
         status_bg: c(0x181818),
         status_fg: c(0xcccccc),
@@ -82,8 +86,9 @@ fn light() -> Theme {
         activity_bg: c(0xf8f8f8),
         activity_fg: c(0x616161),
         activity_active: c(0x1f1f1f),
-        tab_bar_bg: c(0xf8f8f8),
+        tab_bar_bg: c(0xececec),
         tab_active_bg: c(0xffffff),
+        tab_border: c(0xb8b8b8),
         tab_inactive_fg: c(0x616161),
         status_bg: c(0xf8f8f8),
         status_fg: c(0x3b3b3b),
@@ -109,17 +114,25 @@ fn light() -> Theme {
     }
 }
 
-static THEME: OnceLock<Theme> = OnceLock::new();
+static LIGHT: LazyLock<Theme> = LazyLock::new(light);
+static DARK: LazyLock<Theme> = LazyLock::new(dark);
+static IS_DARK: AtomicBool = AtomicBool::new(false);
 
-pub fn init(setting: &str) {
+/// 設定の値（"light" / "dark" / "system"）に合わせて配色を選ぶ。起動後に呼んでもよい。
+pub fn apply(setting: &str) {
     let dark_mode = match setting {
-        "light" => false,
+        "dark" => true,
         "system" => crate::shell::system_prefers_dark(),
-        _ => true,
+        _ => false,
     };
-    let _ = THEME.set(if dark_mode { dark() } else { light() });
+    IS_DARK.store(dark_mode, Ordering::Relaxed);
+}
+
+/// 暗い配色を使っているか。
+pub fn is_dark() -> bool {
+    IS_DARK.load(Ordering::Relaxed)
 }
 
 pub fn theme() -> &'static Theme {
-    THEME.get_or_init(dark)
+    if is_dark() { &DARK } else { &LIGHT }
 }

@@ -65,9 +65,7 @@ impl Workspace {
             PaletteMode::Commands => actions::palette_commands()
                 .into_iter()
                 .map(|(key, action)| {
-                    // ショートカットが無いと gpui はアクション名を返すので、その場合は空にする。
-                    let keys = window.keystroke_text_for(action.as_ref(), cx);
-                    let keys = if keys.contains("::") { String::new() } else { keys };
+                    let keys = self.shortcut_text(action.as_ref(), window);
                     let label = t(key).to_string();
                     PaletteItem::Command { search: format!("{label} {}", en(key)), label, keys, action }
                 })

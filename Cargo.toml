@@ -15,8 +15,13 @@ build = "build.rs"
 anyhow = "1.0.105"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "7.0.0"
-gpui = "0.3.0"
-gpui_platform = "0.3.0"
+futures = "0.3"
+gpui = { version = "0.3.0", features = ["windows-manifest"] }
+# 総合窓口の gpui_platform は、使わない Web 版の部品が office-render と両立しない版を求めるので使わない
+gpui_platform_windows = "0.3.0"
+image = { version = "0.25", default-features = false }
+# xlsx / pptx の描画。reOfficePeak のリポジトリを隣のフォルダ re-office-peak に置いてビルドする
+office-render = { path = "../re-office-peak/crates/office-render" }
 raw-window-handle = "0.6"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -24,6 +29,7 @@ unicode-segmentation = "1.12"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

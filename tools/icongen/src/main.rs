@@ -1,12 +1,12 @@
 //! reExplorer のアプリアイコンを生成する（外部クレートなし）。
 //!
-//! モチーフ: エクスプローラのフォルダ + Rust 色の歯車。
+//! モチーフ: エクスプローラのフォルダ。
+//! 右下に「re」シリーズ共通のバッジ（assets/brand/re-badge.svg）を重ねる。
 //! 図形は符号付き距離関数で定義し、4x4 のスーパーサンプリングでラスタライズする。
 //! 出力: assets/app.ico（16〜256px の PNG を格納）と assets/app-256.png
 //!
 //! 使い方: `cargo run -p icongen`（リポジトリのルートで実行）
 
-use std::f32::consts::PI;
 use std::path::Path;
 
 type Rgba = [f32; 4];
@@ -27,25 +27,114 @@ fn sd_round_rect(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> 
     outside + dx.max(dy).min(0.) - r
 }
 
-fn sd_circle(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> f32 {
-    ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - r
+/// バッジの一辺（アイコンの一辺に対する割合）。
+/// 64px 以上は reBrand の仕様書 10 章の 40%。小さいアイコンでは「re」が潰れないよう大きくする。
+fn badge_scale(size: u32) -> f32 {
+    match size {
+        0..=16 => 0.75,
+        17..=24 => 0.70,
+        25..=32 => 0.625,
+        33..=48 => 0.5,
+        _ => 0.4,
+    }
 }
 
-/// 歯車の距離（近似）。歯は台形状に丸めた矩形波。
-fn sd_gear(x: f32, y: f32, cx: f32, cy: f32, r_in: f32, r_out: f32, teeth: u32) -> f32 {
-    let dx = x - cx;
-    let dy = y - cy;
-    let d = (dx * dx + dy * dy).sqrt();
-    let a = dy.atan2(dx) + PI / teeth as f32 / 2.;
-    let phase = (a * teeth as f32 / (2. * PI)).rem_euclid(1.0);
-    // 0..1 の位相で、歯の部分は外半径、谷は内半径。境界はなめらかに補間する。
-    let t = ((phase - 0.5).abs() * 4. - 0.55).clamp(-0.25, 0.25) * 2. + 0.5;
-    let r = r_in + (r_out - r_in) * t.clamp(0., 1.);
-    d - r
+/// 「re」のバッジ。角丸の下地 2 枚と、印の輪郭（折れ線）からなる。座標は 0..256。
+struct Badge {
+    contours: Vec<Vec<[f32; 2]>>,
+}
+
+impl Badge {
+    /// `re-badge.svg` の `<path>` を読む。使われている命令は M C H V Z（絶対座標）だけ。
+    fn parse(svg: &str) -> Badge {
+        let mut contours = Vec::new();
+        for part in svg.split(" d=\"").skip(1) {
+            let d = part.split('"').next().unwrap_or_default();
+            contours.extend(flatten(d));
+        }
+        // SVG 側の transform="translate(128 128) scale(0.86) translate(-128 -128)"
+        assert!(svg.contains("translate(128 128) scale(0.86) translate(-128 -128)"), "バッジの配置が変わっています");
+        for p in contours.iter_mut().flatten() {
+            *p = p.map(|v| (v - 128.) * 0.86 + 128.);
+        }
+        Badge { contours }
+    }
+
+    fn shade(&self, x: f32, y: f32) -> Option<Rgba> {
+        if sd_round_rect(x, y, 0., 0., 256., 256., 68.) >= 0. {
+            return None;
+        }
+        let dark = sd_round_rect(x, y, 10., 10., 246., 246., 58.) < 0.;
+        Some(if dark && !self.in_mark(x, y) { hex(0x222222) } else { hex(0xFFFFFF) })
+    }
+
+    /// 偶奇規則の内外判定。3 つのパーツは重ならないので、まとめて数えてよい。
+    fn in_mark(&self, x: f32, y: f32) -> bool {
+        let mut inside = false;
+        for c in &self.contours {
+            for (i, a) in c.iter().enumerate() {
+                let b = c[(i + 1) % c.len()];
+                if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    }
+}
+
+/// SVG のパスデータを、輪郭ごとの折れ線にする。
+fn flatten(d: &str) -> Vec<Vec<[f32; 2]>> {
+    const STEPS: usize = 12;
+    let mut out: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut at = [0f32; 2];
+    let commands: Vec<usize> = d.char_indices().filter(|(_, c)| c.is_ascii_alphabetic()).map(|(i, _)| i).collect();
+    for (n, &start) in commands.iter().enumerate() {
+        let end = commands.get(n + 1).copied().unwrap_or(d.len());
+        let args: Vec<f32> = d[start + 1..end]
+            .split([' ', ','])
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse().expect("パスの数値を読めません"))
+            .collect();
+        match &d[start..=start] {
+            "M" => {
+                at = [args[0], args[1]];
+                out.push(vec![at]);
+            }
+            "H" | "V" => {
+                at[usize::from(&d[start..=start] == "V")] = args[0];
+                out.last_mut().expect("M がありません").push(at);
+            }
+            "C" => {
+                for c in args.as_chunks::<6>().0 {
+                    let from = at;
+                    for k in 1..=STEPS {
+                        let t = k as f32 / STEPS as f32;
+                        let u = 1. - t;
+                        at = [0, 1].map(|i| {
+                            u * u * u * from[i] + 3. * u * u * t * c[i] + 3. * u * t * t * c[i + 2] + t * t * t * c[i + 4]
+                        });
+                        out.last_mut().expect("M がありません").push(at);
+                    }
+                }
+            }
+            "Z" => {}
+            other => panic!("対応していないパス命令です: {other}"),
+        }
+    }
+    out
 }
 
 /// 図形を重ねて 1 ピクセルの色を返す。
-fn shade(x: f32, y: f32) -> Rgba {
+fn shade(x: f32, y: f32, badge: &Badge, scale: f32) -> Rgba {
+    let origin = 1. - scale;
+    if x > origin
+        && y > origin
+        && let Some(c) = badge.shade((x - origin) / scale * 256., (y - origin) / scale * 256.)
+    {
+        return c;
+    }
+
     let mut px: Rgba = [0., 0., 0., 0.];
     let mut over = |c: Rgba, inside: bool| {
         if inside {
@@ -64,20 +153,11 @@ fn shade(x: f32, y: f32) -> Rgba {
     over(hex(0xE9B64F), sd_round_rect(x, y, 0.06, 0.34, 0.94, 0.86, 0.07) < 0.);
     // 前面上端のハイライト
     over([1., 1., 1., 0.25], sd_round_rect(x, y, 0.06, 0.34, 0.94, 0.385, 0.03) < 0.);
-
-    // 歯車（右下）。背景から浮かせるため濃い縁を付ける。
-    let (gx, gy) = (0.70, 0.66);
-    let gear = sd_gear(x, y, gx, gy, 0.205, 0.265, 10);
-    over(hex(0x2B1A12), gear < 0.03);
-    over(hex(0xCE422B), gear < 0.);
-    // 内側のリングと軸穴
-    over(hex(0xE8644A), sd_circle(x, y, gx, gy, 0.16) < 0.);
-    over(hex(0xCE422B), sd_circle(x, y, gx, gy, 0.125) < 0.);
-    over(hex(0x2B1A12), sd_circle(x, y, gx, gy, 0.065) < 0.);
     px
 }
 
-fn render(size: u32) -> Vec<u8> {
+fn render(size: u32, badge: &Badge) -> Vec<u8> {
+    let scale = badge_scale(size);
     const SS: u32 = 4;
     let mut out = Vec::with_capacity((size * size * 4) as usize);
     for py in 0..size {
@@ -87,7 +167,7 @@ fn render(size: u32) -> Vec<u8> {
                 for sx in 0..SS {
                     let x = (pxl as f32 + (sx as f32 + 0.5) / SS as f32) / size as f32;
                     let y = (py as f32 + (sy as f32 + 0.5) / SS as f32) / size as f32;
-                    let c = shade(x, y);
+                    let c = shade(x, y, badge, scale);
                     // 乗算済みアルファで平均する
                     for (a, v) in acc.iter_mut().zip(&c[..3]) {
                         *a += v * c[3];
@@ -195,8 +275,9 @@ fn encode_ico(images: &[(u32, Vec<u8>)]) -> Vec<u8> {
 fn main() -> std::io::Result<()> {
     let assets = Path::new("assets");
     std::fs::create_dir_all(assets)?;
-    let sizes = [16, 24, 32, 48, 64, 128, 256];
-    let images: Vec<(u32, Vec<u8>)> = sizes.iter().map(|&s| (s, encode_png(s, &render(s)))).collect();
+    let badge = Badge::parse(&std::fs::read_to_string(assets.join("brand/re-badge.svg"))?);
+    let sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+    let images: Vec<(u32, Vec<u8>)> = sizes.iter().map(|&s| (s, encode_png(s, &render(s, &badge)))).collect();
     std::fs::write(assets.join("app.ico"), encode_ico(&images))?;
     std::fs::write(assets.join("app-256.png"), &images.last().unwrap().1)?;
     println!("wrote assets/app.ico ({} sizes) and assets/app-256.png", sizes.len());
@@ -210,6 +291,18 @@ mod tests {
     #[test]
     fn crc_known_value() {
         assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+    }
+
+    #[test]
+    fn badge_shape() {
+        let badge = Badge::parse(include_str!("../../../assets/brand/re-badge.svg"));
+        assert_eq!(badge.contours.len(), 4); // 頭、r、e の外側と穴
+        assert!(badge.shade(1., 1.).is_none()); // 角丸の外は透明
+        assert_eq!(badge.shade(128., 4.), Some(hex(0xFFFFFF))); // 白縁
+        assert_eq!(badge.shade(128., 20.), Some(hex(0x222222))); // 下地
+        let at = |x: f32, y: f32| badge.shade((x - 128.) * 0.86 + 128., (y - 128.) * 0.86 + 128.);
+        assert_eq!(at(55., 200.), Some(hex(0xFFFFFF))); // r の脚
+        assert_eq!(at(155., 152.), Some(hex(0x222222))); // e の穴
     }
 
     #[test]

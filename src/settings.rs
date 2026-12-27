@@ -21,12 +21,14 @@ pub struct Settings {
     pub date_format: String,
     pub favorites: Vec<PathBuf>,
     pub restore_session: bool,
+    /// office-peek.exe の場所。なければ reExplorer.exe と同じフォルダを見る。
+    pub office_peek_path: Option<PathBuf>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: "dark".into(),
+            theme: "light".into(),
             language: "auto".into(),
             font_family: "Segoe UI".into(),
             font_size: 13.0,
@@ -38,6 +40,7 @@ impl Default for Settings {
             date_format: "%Y/%m/%d %H:%M".into(),
             favorites: Vec::new(),
             restore_session: true,
+            office_peek_path: None,
         }
     }
 }
