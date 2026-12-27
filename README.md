@@ -1,0 +1,98 @@
+# reExplorer
+
+<img src="assets/app-256.png" width="96" align="right" alt="reExplorer icon">
+
+Windows 向けの軽量ファイルエクスプローラ。Rust と [gpui](https://crates.io/crates/gpui) で書かれ、
+VS Code のような画面構成（アクティビティバー・サイドバー・エディタ風タブ・分割）で操作できます。
+
+> 機能構成は [Maguro v0.3.6](https://github.com/Samek86/maguro/releases/tag/v0.3.6) を参考にしています（コードは流用していません）。
+
+## 主な機能（v0.1）
+
+- アクティビティバー + サイドバー：エクスプローラ（ドライブ / フォルダツリー）、お気に入り、ファイル名検索
+- エディタ風タブ：プレビュータブ（斜体）、中クリックで閉じる、閉じたタブを開き直す
+- エディタグループの分割：右 / 下に最大 4 つ、境界はドラッグでサイズ変更
+- 詳細表示の一覧：仮想化描画、列見出しで並べ替え、自然順、タイプアヘッド、フィルタ
+- パンくずリスト / パスの直接入力（`%USERPROFILE%` などを展開）
+- コマンドパレット（Ctrl+Shift+P）とフォルダへ移動（Ctrl+P）
+- Windows 標準のコピー・移動・ごみ箱・元に戻す、Explorer とのクリップボード相互運用
+- 右クリックで Windows のシェルコンテキストメニュー
+- プレビューパネル（画像・テキスト・フォルダの中身）
+- ダーク / ライトテーマ、日本語 / 英語 UI、セッション復元
+
+詳しくは [docs/reExplorer-spec.md](docs/reExplorer-spec.md) を参照してください。
+
+## 動作環境
+
+- Windows 10 1903 以降 / Windows 11（x64）
+- DirectX 11 対応 GPU
+
+## ビルド
+
+最新の stable Rust（gpui は最新 stable を前提にしています）と MSVC ビルドツールが必要です。
+
+```powershell
+rustup update stable
+cargo build --release
+```
+
+`target\release\reExplorer.exe` ができます。単体で動作します。
+
+アイコンを作り直す場合（`assets/app.ico` と `assets/app-256.png` を再生成）:
+
+```powershell
+cargo run -p icongen
+```
+
+## 主なショートカット
+
+| キー | 動作 |
+| --- | --- |
+| Ctrl+Shift+P / F1 | コマンドパレット |
+| Ctrl+P | フォルダへ移動 |
+| Ctrl+B | サイドバーの表示切替 |
+| Alt+P | プレビューパネル |
+| Ctrl+T / Ctrl+W | タブを開く / 閉じる |
+| Ctrl+\\ | 右に分割 |
+| Alt+← / Alt+→ / Alt+↑ | 戻る / 進む / 親フォルダ |
+| Ctrl+L | パスを入力 |
+| Ctrl+F | フィルタ |
+| F2 / Delete / Ctrl+Shift+N | 名前の変更 / ごみ箱へ / 新しいフォルダ |
+
+全一覧は [仕様書 §5](docs/reExplorer-spec.md#5-キーボードショートカット一覧既定) にあります。
+
+## 設定
+
+`%APPDATA%\reExplorer\settings.json`（exe と同じフォルダに `portable.txt` を置くとポータブルモード）。
+Ctrl+, で開けます。
+
+## 構成
+
+- `src/main.rs` 起動、キー割り当て、窓の生成
+- `src/workspace.rs` 状態と操作（コマンド・ファイル操作・セッション）
+- `src/ui.rs` 画面の描画（アクティビティバー・タブ・一覧・ステータスバー）
+- `src/sidebar.rs` / `src/palette.rs` / `src/preview.rs` サイドバー、コマンドパレット、プレビュー
+- `src/fs.rs` 読み込みと並べ替え、`src/shell.rs` Windows シェルとの連携
+- `tools/icongen/` アプリアイコンを Rust のコードで描くツール
+- `build.rs` アイコンを exe に埋め込む
+- `scripts/make_dist.ps1` 配布用 zip の作成
+- `docs/reExplorer-spec.md` 仕様書
+
+テストは次で実行します。
+
+```powershell
+cargo test --workspace
+```
+
+配布用 zip（`dist\reExplorer-<版>-windows-x64.zip`）の作成には Python 3 も必要です。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\make_dist.ps1
+```
+
+## ライセンス
+
+MIT ライセンスです（[LICENSE](LICENSE)）。
+`src/text_input.rs` は gpui の `examples/input.rs` を元にしており、元のコードは Apache-2.0 です
+（[ライセンス文](docs/licenses/gpui-LICENSE-APACHE.txt)）。
+配布用 zip には、exe に組み込んだライブラリのライセンス文を `THIRD-PARTY-LICENSES.txt` として同梱します。

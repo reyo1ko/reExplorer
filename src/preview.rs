@@ -1,0 +1,234 @@
+//! プレビューパネル（画像・テキスト・フォルダ・その他の情報）。
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use gpui::{AnyElement, Context, ObjectFit, Task, div, img, prelude::*, px};
+
+use crate::fs::{self, Entry};
+use crate::i18n::t;
+use crate::icons::{self, Kind};
+use crate::theme::theme;
+use crate::workspace::{ResizeKind, Workspace};
+
+const TEXT_LIMIT: usize = 256 * 1024;
+const TEXT_LINES: usize = 3000;
+
+#[derive(Default)]
+pub enum PreviewContent {
+    #[default]
+    None,
+    Loading,
+    Image(PathBuf),
+    Text { text: String, truncated: bool },
+    Folder { count: usize, names: Vec<String> },
+    Info,
+    Unsupported,
+}
+
+#[derive(Default)]
+pub struct PreviewState {
+    pub entry: Option<Entry>,
+    pub content: PreviewContent,
+    task: Option<Task<()>>,
+}
+
+fn decode_text(bytes: &[u8]) -> Option<String> {
+    // UTF-16 LE（BOM 付き）
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        let u: Vec<u16> = bytes[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        return Some(String::from_utf16_lossy(&u));
+    }
+    let b = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    // NUL を含むものはバイナリとみなす。
+    if b.iter().take(8192).any(|&c| c == 0) {
+        return None;
+    }
+    match std::str::from_utf8(b) {
+        Ok(s) => Some(s.to_string()),
+        // 末尾で文字が切れた場合は有効な部分まで使う。
+        Err(e) if e.error_len().is_none() => Some(String::from_utf8_lossy(&b[..e.valid_up_to()]).into_owned()),
+        Err(_) => None,
+    }
+}
+
+fn load(entry: &Entry) -> PreviewContent {
+    if entry.is_dir {
+        return match fs::read_dir(&entry.path) {
+            Ok(mut items) => {
+                fs::sort_entries(&mut items, fs::SortKey::Name, true);
+                let count = items.len();
+                PreviewContent::Folder { count, names: items.into_iter().take(50).map(|e| e.name).collect() }
+            }
+            Err(_) => PreviewContent::Info,
+        };
+    }
+    let ext = entry.ext();
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "svg" | "tif" | "tiff") {
+        return PreviewContent::Image(entry.path.clone());
+    }
+    if matches!(icons::kind_of_ext(&ext), Kind::Archive | Kind::Media | Kind::Exe) {
+        return PreviewContent::Info;
+    }
+    let mut buf = Vec::with_capacity(TEXT_LIMIT.min(entry.size as usize));
+    let Ok(file) = std::fs::File::open(&entry.path) else { return PreviewContent::Info };
+    if file.take(TEXT_LIMIT as u64).read_to_end(&mut buf).is_err() {
+        return PreviewContent::Info;
+    }
+    match decode_text(&buf) {
+        Some(text) => {
+            let mut truncated = entry.size as usize > TEXT_LIMIT;
+            let lines: Vec<&str> = text.lines().take(TEXT_LINES + 1).collect();
+            if lines.len() > TEXT_LINES {
+                truncated = true;
+            }
+            let text = lines.into_iter().take(TEXT_LINES).collect::<Vec<_>>().join("\n");
+            PreviewContent::Text { text, truncated }
+        }
+        None => PreviewContent::Unsupported,
+    }
+}
+
+impl Workspace {
+    /// 選択が変わったらプレビューを更新する。
+    pub fn update_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.preview_visible {
+            return;
+        }
+        let entry = self.tab().cursor_entry().cloned();
+        let same = match (&self.preview.entry, &entry) {
+            (Some(a), Some(b)) => a.path == b.path && a.modified == b.modified,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.preview.entry = entry.clone();
+        let Some(entry) = entry else {
+            self.preview.content = PreviewContent::None;
+            self.preview.task = None;
+            return;
+        };
+        if entry.is_drive {
+            self.preview.content = PreviewContent::Info;
+            return;
+        }
+        self.preview.content = PreviewContent::Loading;
+        let bg = cx.background_executor().clone();
+        self.preview.task = Some(cx.spawn(async move |this, cx| {
+            let e = entry.clone();
+            let content = bg.spawn(async move { load(&e) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.preview.entry.as_ref().map(|x| &x.path) == Some(&entry.path) {
+                    this.preview.content = content;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub fn render_preview(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let th = theme();
+        let fmt = self.settings.date_format.clone();
+        let header = self.preview.entry.as_ref().map(|e| {
+            let (ic, color) = icons::icon_for(e);
+            let mut meta = vec![icons::kind_label(e)];
+            if !e.is_dir {
+                meta.push(fs::format_size(e.size));
+            }
+            let time = fs::format_time(e.modified, &fmt);
+            if !time.is_empty() {
+                meta.push(time);
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .border_b_1()
+                .border_color(th.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(gpui::svg().path(ic).size(px(18.)).flex_none().text_color(color))
+                        .child(div().truncate().text_color(th.fg).child(e.name.clone())),
+                )
+                .child(div().text_size(px(11.)).text_color(th.fg_muted).child(meta.join("  ·  ")))
+        });
+
+        let body: AnyElement = match &self.preview.content {
+            PreviewContent::None => muted(t("preview_none")),
+            PreviewContent::Loading => muted(t("loading")),
+            PreviewContent::Info => div().into_any_element(),
+            PreviewContent::Unsupported => muted(t("preview_binary")),
+            PreviewContent::Image(p) => div()
+                .flex_1()
+                .p_2()
+                .flex()
+                .justify_center()
+                .child(img(Path::new(p).to_path_buf()).max_w_full().max_h_full().object_fit(ObjectFit::Contain))
+                .into_any_element(),
+            PreviewContent::Text { text, truncated } => div()
+                .id("preview-text")
+                .flex_1()
+                .overflow_scroll()
+                .p_3()
+                .font_family("Cascadia Mono")
+                .text_size(px(12.))
+                .text_color(th.fg)
+                .child(text.clone())
+                .when(*truncated, |d| d.child(div().pt_2().text_color(th.fg_muted).child(t("preview_truncated"))))
+                .into_any_element(),
+            PreviewContent::Folder { count, names } => div()
+                .id("preview-folder")
+                .flex_1()
+                .overflow_y_scroll()
+                .p_3()
+                .flex()
+                .flex_col()
+                .child(div().pb_2().text_color(th.fg_muted).child(format!("{count} {}", t("preview_folder_items"))))
+                .children(names.iter().map(|n| div().truncate().text_color(th.fg).child(n.clone())))
+                .into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_row()
+            .h_full()
+            .flex_none()
+            .child(crate::ui::resize_handle("preview-resize", ResizeKind::Preview, true, cx))
+            .child(
+                div()
+                    .w(px(self.settings.preview_width))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .bg(th.sidebar_bg)
+                    .children(header)
+                    .child(body),
+            )
+            .into_any_element()
+    }
+}
+
+fn muted(text: &str) -> AnyElement {
+    div().p_4().text_color(theme().fg_muted).child(text.to_string()).into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_text;
+
+    #[test]
+    fn decodes() {
+        assert_eq!(decode_text(b"\xef\xbb\xbfabc").as_deref(), Some("abc"));
+        assert_eq!(decode_text(&[0xff, 0xfe, b'h', 0, b'i', 0]).as_deref(), Some("hi"));
+        assert!(decode_text(b"a\0b").is_none());
+        // マルチバイト文字の途中で切れても先頭部分を返す
+        let s = "あい".as_bytes();
+        assert_eq!(decode_text(&s[..4]).as_deref(), Some("あ"));
+    }
+}

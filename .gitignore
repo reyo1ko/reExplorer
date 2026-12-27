@@ -1,0 +1,5 @@
+# ビルド結果
+/target/
+*.pdb
+# 配布用 zip(GitHub の Releases に添付する)
+/dist/
