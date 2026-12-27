@@ -7,8 +7,19 @@ Set-Location (Split-Path $PSScriptRoot)
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 $name = "reExplorer-$version-windows-x64"
 
-cargo build --release --locked
+# exe にはソースの場所が残る。ユーザー名が入らないよう、ユーザーのフォルダを別の名前に置き換える。
+$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=C:\build"
+try { cargo build --release --locked } finally { Remove-Item Env:CARGO_ENCODED_RUSTFLAGS }
 if ($LASTEXITCODE -ne 0) { throw "ビルドに失敗しました" }
+
+# 置き換えの漏れがあれば、配布物を作らずに止める。
+$bytes = [IO.File]::ReadAllBytes("$PWD\target\release\reExplorer.exe")
+foreach ($encoding in 'iso-8859-1', 'utf-16') {
+    $text = [Text.Encoding]::GetEncoding($encoding).GetString($bytes)
+    if ($text.IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        throw "exe にユーザーのフォルダ名が残っています ($encoding)"
+    }
+}
 
 # エクスプローラーは同じ場所の exe のアイコンを覚えていて、作り直しても古い絵を出すことがある。変わったことを知らせる。
 $shell = Add-Type -PassThru -Namespace Dist -Name Shell -MemberDefinition @'

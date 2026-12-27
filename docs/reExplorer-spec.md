@@ -368,3 +368,4 @@ MIT。gpui は Apache-2.0。`text_input.rs` は gpui の `examples/input.rs`（A
 
 配布用 zip は `scripts/make_dist.ps1` で作る。中身は `reExplorer.exe`、README.md、LICENSE、
 `THIRD-PARTY-LICENSES.txt`（`scripts/third_party_licenses.py` が依存クレートのライセンス文をまとめたもの）。
+exe に残るソースの場所からはユーザー名を除き（`C:\build` に置き換える）、残っていたら zip を作らずに止まる。
