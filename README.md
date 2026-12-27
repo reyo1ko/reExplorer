@@ -18,7 +18,7 @@ VS Code のような画面構成（アクティビティバー・サイドバー
 - Windows 標準のコピー・移動・ごみ箱・元に戻す、Explorer とのクリップボード相互運用
 - 右クリックメニュー（項目の上 / 何もない場所）。「その他のオプション」から Windows のシェルメニューも開ける
 - プレビューパネル（画像・テキスト・Excel / PowerPoint・フォルダの中身）
-- xlsx / pptx を [reOfficePeak](https://github.com/reyo1ko/reOfficePeak) で開く（右クリックの「Office Peek で開く」）
+- xlsx / pptx を [reOfficePeak](https://github.com/reyo1ko/re-office-peak) で開く（右クリックの「Office Peek で開く」）
 - ライト（既定） / ダークテーマ（左下の歯車から切り替え）、日本語 / 英語 UI、セッション復元
 
 詳しくは [docs/reExplorer-spec.md](docs/reExplorer-spec.md) を参照してください。
@@ -32,11 +32,13 @@ VS Code のような画面構成（アクティビティバー・サイドバー
 
 最新の stable Rust（gpui は最新 stable を前提にしています）と MSVC ビルドツールが必要です。
 
-Excel / PowerPoint の描画は [reOfficePeak](https://github.com/reyo1ko/reOfficePeak) の `crates/office-render` を使います。
-このフォルダの隣に `re-office-peak` という名前で置いてください。
+Excel / PowerPoint の描画は [reOfficePeak](https://github.com/reyo1ko/re-office-peak) の `crates/office-render` を使います。
+2 つのリポジトリを同じフォルダに並べて clone してください。
 
 ```powershell
-git clone https://github.com/reyo1ko/reOfficePeak ..\re-office-peak
+git clone https://github.com/reyo1ko/re-office-peak
+git clone https://github.com/reyo1ko/reExplorer
+cd reExplorer
 rustup update stable
 cargo build --release
 ```

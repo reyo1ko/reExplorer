@@ -20,7 +20,7 @@ gpui = { version = "0.3.0", features = ["windows-manifest"] }
 # 総合窓口の gpui_platform は、使わない Web 版の部品が office-render と両立しない版を求めるので使わない
 gpui_platform_windows = "0.3.0"
 image = { version = "0.25", default-features = false }
-# xlsx / pptx の描画。reOfficePeak のリポジトリを隣のフォルダ re-office-peak に置いてビルドする
+# xlsx / pptx の描画。隣に clone した re-office-peak（アプリ名 reOfficePeak）を使う
 office-render = { path = "../re-office-peak/crates/office-render" }
 raw-window-handle = "0.6"
 serde = { version = "1.0.230", features = ["derive"] }

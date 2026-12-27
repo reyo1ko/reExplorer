@@ -331,7 +331,7 @@ reExplorer/
 ```
 
 - UI スレッドでは重い I/O をしない。ディレクトリ読み込み・検索・ファイル操作は `cx.background_executor()` で実行し、結果を `cx.spawn` でビューに戻す。
-- Excel / PowerPoint の描画は、reOfficePeak のリポジトリの `crates/office-render` を使う（隣のフォルダ `../re-office-peak` を参照）。ファイルを渡すと画像（RGBA）を返す部品で、画面のライブラリには依存しない。
+- Excel / PowerPoint の描画は、reOfficePeak のリポジトリ（[re-office-peak](https://github.com/reyo1ko/re-office-peak)）の `crates/office-render` を使う。同じフォルダに並べて clone し、`../re-office-peak` として参照する。ファイルを渡すと画像（RGBA）を返す部品で、画面のライブラリには依存しない。
 - gpui は `gpui` と `gpui_platform_windows` を直接使う。総合窓口の `gpui_platform` は、使わない Web 版の部品が `office-render` と両立しない版の依存を求めるため使わない。
 - `panic = "abort"` にはしない。壊れた Office ファイルで落ちないための仕組み（`catch_unwind`）が効かなくなる。
 - Windows API は `windows` クレートで呼ぶ。`unsafe` は `shell.rs` に閉じ込める。
