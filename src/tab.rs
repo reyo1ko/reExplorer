@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use gpui::{ScrollHandle, UniformListScrollHandle, point, px};
 
@@ -55,6 +56,8 @@ pub struct Chain {
     pub back: Vec<Place>,
     pub forward: Vec<Place>,
     pub scroll: ScrollHandle,
+    /// 前回の続きとして開き、まだ読み込めていない。フォルダがなくなっていたらタブごと閉じる。
+    pub restored: bool,
     /// 最後に横スクロールを合わせたときの状態（操作中の列、右端の列、表示幅、列の幅）。
     shown: (u64, u64, i32, i32),
 }
@@ -69,6 +72,7 @@ impl Chain {
             back: Vec::new(),
             forward: Vec::new(),
             scroll: ScrollHandle::new(),
+            restored: false,
             shown: Default::default(),
         }
     }
@@ -76,6 +80,7 @@ impl Chain {
     /// `root` から `deep` までの列を開いた状態で作る。
     pub fn restore(root: PathBuf, deep: PathBuf) -> Self {
         let mut chain = Self::new(root.clone());
+        chain.restored = true;
         chain.go_to(Place { root, at: deep.clone(), deep });
         chain
     }
@@ -271,6 +276,8 @@ pub struct Tab {
     pub sort: SortKey,
     pub ascending: bool,
     pub filter: String,
+    /// 読み込んだときのフォルダの更新日時。変わっていたら読み直す。
+    pub stamp: Option<SystemTime>,
     pub filter_open: bool,
     pub loading: bool,
     pub loaded_once: bool,
@@ -308,6 +315,7 @@ impl Tab {
             load_gen: 0,
             pending_select: None,
             pending_rename: false,
+            stamp: None,
             select_first: false,
         }
     }
@@ -354,10 +362,16 @@ impl Tab {
         let cursor_path = self.cursor_entry().map(|e| e.path.clone());
         sort_entries(&mut entries, self.sort, self.ascending);
         self.entries = entries;
+        let first = !self.loaded_once;
         self.loading = false;
         self.loaded_once = true;
         self.error = None;
+        // 読み直しただけなら、見ている位置を動かさない。
+        let reveal = first || self.pending_select.is_some();
         self.rebuild_visible(show_hidden, &keep, cursor_path);
+        if reveal {
+            self.reveal_cursor();
+        }
     }
 
     pub fn resort(&mut self, show_hidden: bool) {
@@ -365,12 +379,14 @@ impl Tab {
         let cursor_path = self.cursor_entry().map(|e| e.path.clone());
         sort_entries(&mut self.entries, self.sort, self.ascending);
         self.rebuild_visible(show_hidden, &keep, cursor_path);
+        self.reveal_cursor();
     }
 
     pub fn refilter(&mut self, show_hidden: bool) {
         let keep: HashSet<PathBuf> = self.selected_paths().into_iter().collect();
         let cursor_path = self.cursor_entry().map(|e| e.path.clone());
         self.rebuild_visible(show_hidden, &keep, cursor_path);
+        self.reveal_cursor();
     }
 
     fn rebuild_visible(&mut self, show_hidden: bool, keep: &HashSet<PathBuf>, cursor_path: Option<PathBuf>) {
@@ -407,10 +423,13 @@ impl Tab {
         if self.cursor.is_none() && !self.visible.is_empty() {
             self.cursor = self.selected.iter().next().copied();
         }
+        self.anchor = self.cursor;
+    }
+
+    fn reveal_cursor(&self) {
         if let Some(c) = self.cursor {
             self.scroll.scroll_to_item(c, gpui::ScrollStrategy::Center);
         }
-        self.anchor = self.cursor;
     }
 
     pub fn select_only(&mut self, ix: usize) {

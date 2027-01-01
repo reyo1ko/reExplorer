@@ -16,7 +16,9 @@ VS Code のような画面構成（アクティビティバー・サイドバー
 - 一覧：仮想化描画、並べ替え、更新日時・種類・サイズの表示切り替え（既定は非表示）、自然順、タイプアヘッド、フィルタ
 - パンくずリスト / パスの直接入力（`%USERPROFILE%` などを展開）
 - コマンドパレット（Ctrl+Shift+P）とフォルダへ移動（Ctrl+P）
-- Windows 標準のコピー・移動・ごみ箱・元に戻す、Explorer とのクリップボード相互運用
+- Windows 標準のコピー・移動・ごみ箱、Ctrl+Z で元に戻す、Explorer とのクリップボード相互運用
+- ドラッグ&ドロップ（列・フォルダ・ツリーの間、Explorer などほかのアプリとの間）
+- ほかのアプリでの変更を自動で反映
 - 右クリックメニュー（項目の上 / 何もない場所）。「その他のオプション」から Windows のシェルメニューも開ける
 - プレビューパネル（画像・テキスト・Excel / PowerPoint・フォルダの中身）
 - xlsx / pptx を [reOfficePeak](https://github.com/reyo1ko/re-office-peak) で開く（右クリックの「Office Peek で開く」）
@@ -33,11 +35,10 @@ VS Code のような画面構成（アクティビティバー・サイドバー
 
 最新の stable Rust（gpui は最新 stable を前提にしています）と MSVC ビルドツールが必要です。
 
-Excel / PowerPoint の描画は [reOfficePeak](https://github.com/reyo1ko/re-office-peak) の `crates/office-render` を使います。
-2 つのリポジトリを同じフォルダに並べて clone してください。
+Excel / PowerPoint の描画は [reOfficePeak](https://github.com/reyo1ko/re-office-peak) の `crates/office-render` を使います
+（ビルド時に自動で取得します）。
 
 ```powershell
-git clone https://github.com/reyo1ko/re-office-peak
 git clone https://github.com/reyo1ko/reExplorer
 cd reExplorer
 rustup update stable
@@ -66,6 +67,7 @@ cargo run -p icongen
 | Alt+← / Alt+→ / Alt+↑ | 戻る / 進む / 親フォルダ |
 | Ctrl+L | パスを入力 |
 | Ctrl+F | フィルタ |
+| Ctrl+Z | 元に戻す |
 | F2 / Delete / Ctrl+Shift+N | 名前の変更 / ごみ箱へ / 新しいフォルダ |
 
 全一覧は [仕様書 §5](docs/reExplorer-spec.md#5-キーボードショートカット一覧既定) にあります。
@@ -86,7 +88,7 @@ Ctrl+, で開けます。
 - `src/sidebar.rs` / `src/palette.rs` / `src/preview.rs` サイドバー、コマンドパレット、プレビュー
 - `src/office.rs` Excel / PowerPoint のプレビューと、Office Peek の起動
 - `src/menu.rs` 右クリックメニュー
-- `src/fs.rs` 読み込みと並べ替え、`src/shell.rs` Windows シェルとの連携
+- `src/fs.rs` 読み込みと並べ替え、`src/fileop.rs` コピー・移動・削除と取り消し、`src/shell.rs` Windows シェルとの連携
 - `tools/icongen/` アプリアイコンを Rust のコードで描くツール（右下の印は [reBrand](https://github.com/reyo1ko/reBrand) の `re-badge.svg`）
 - `build.rs` アイコンを exe に埋め込む
 - `scripts/make_dist.ps1` 配布用 zip の作成
@@ -103,6 +105,8 @@ cargo test --workspace
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\make_dist.ps1
 ```
+
+`-WithOfficePeek` を付けると、隣に clone した re-office-peak の `dist` にある zip から `office-peek.exe` も同梱します。
 
 ## ライセンス
 

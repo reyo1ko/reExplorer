@@ -2,6 +2,7 @@
 //! ステータスバー。
 
 use gpui::{
+    ExternalPaths,
     AnyElement, AnyView, App, ClickEvent, Context, CursorStyle, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, SharedString, Svg,
     Window, div, prelude::*, px, relative, svg, uniform_list,
@@ -14,7 +15,7 @@ use crate::tab::{MIN_COLUMN_W, column_width, drag_step};
 use crate::text_input::TextInput;
 use crate::theme::theme;
 use crate::menu::MenuItem;
-use crate::workspace::{MAX_GROUPS, Resize, ResizeKind, RowClick, SidebarView, Workspace};
+use crate::workspace::{MAX_GROUPS, Resize, ResizeKind, Press, RowClick, SidebarView, Workspace};
 
 pub const ROW_H: f32 = 22.0;
 const ACTIVITY_W: f32 = 48.0;
@@ -106,6 +107,8 @@ pub fn icon_button(id: impl Into<SharedString>, name: &str, enabled: bool) -> gp
 const COL_MODIFIED_W: f32 = 140.;
 const COL_KIND_W: f32 = 130.;
 const COL_SIZE_W: f32 = 90.;
+/// これだけ動かしたらドラッグとみなす。
+const DRAG_START: f64 = 6.;
 const DETAILS_W: f32 = COL_MODIFIED_W + COL_KIND_W + COL_SIZE_W;
 
 impl Workspace {
@@ -144,6 +147,14 @@ impl Workspace {
     }
 
     fn on_root_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(press) = self.press.take_if(|p| {
+            ev.pressed_button != Some(MouseButton::Left) || (ev.position - p.at).magnitude() > DRAG_START
+        }) {
+            if ev.pressed_button == Some(MouseButton::Left) && !press.paths.is_empty() {
+                self.start_drag(press.paths, window, cx);
+            }
+            return;
+        }
         let Some(r) = &self.resize else { return };
         if ev.pressed_button != Some(MouseButton::Left) {
             self.end_resize(cx);
@@ -179,6 +190,18 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    /// 左ボタンを離した。ドラッグにならなかったクリックの仕上げをする。
+    fn on_root_mouse_up(&mut self, cx: &mut Context<Self>) {
+        self.end_resize(cx);
+        if let Some((gi, id, path)) = self.press.take().and_then(|p| p.collapse)
+            && self.groups.get(gi).is_some_and(|g| g.tab().id == id)
+        {
+            self.active_group = gi;
+            self.tab_mut().select_path(&path);
+            self.after_selection(cx);
+        }
     }
 
     fn end_resize(&mut self, cx: &mut Context<Self>) {
@@ -671,6 +694,7 @@ impl Workspace {
             }))
             .capture_any_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 if ev.button == MouseButton::Left {
+                    this.press = None;
                     this.catch_shifted_double_click(gi, ev, window, cx);
                 }
             }))
@@ -683,6 +707,15 @@ impl Workspace {
                 }),
             )
             .children(columns)
+            .child(
+                // 列の右の空白。落とされたものは、操作中の列のフォルダに入れる。
+                div().flex_1().h_full().drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme().hover)).on_drop(cx.listener(
+                    move |this, files: &ExternalPaths, window, cx| {
+                        let folder = this.groups[gi].tab().path.clone();
+                        this.drop_files(files.paths(), &folder, window, cx);
+                    },
+                )),
+            )
             .into_any_element()
     }
 
@@ -700,6 +733,7 @@ impl Workspace {
             }
         });
         let id = tab.id;
+        let folder = tab.path.clone();
         let count = tab.visible.len();
         let scroll = tab.scroll.clone();
         let message: Option<String> = if let Some(e) = &tab.error {
@@ -731,6 +765,10 @@ impl Workspace {
             .h_full()
             .border_r_1()
             .border_color(th.tab_border)
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme().hover))
+            .on_drop(cx.listener(move |this, files: &ExternalPaths, window, cx| {
+                this.drop_files(files.paths(), &folder, window, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -824,6 +862,14 @@ impl Workspace {
                         .text_color(th.fg)
                         .when_some(bg, |d, c| d.bg(c))
                         .when(bg.is_none(), |d| d.hover(|d| d.bg(th.hover)))
+                        .when(e.is_dir, |d| {
+                            let target = e.path.clone();
+                            d.drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme().selection)).on_drop(cx.listener(
+                                move |this, files: &ExternalPaths, window, cx| {
+                                    this.drop_files(files.paths(), &target, window, cx);
+                                },
+                            ))
+                        })
                         .when(is_cursor && focused, |d| d.border_1().border_color(th.accent.opacity(0.7)))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -926,16 +972,28 @@ impl Workspace {
             }
             return;
         }
+        let mut collapse = None;
         if ev.modifiers.shift {
             tab.select_range_to(vi);
         } else if ev.modifiers.control {
             tab.toggle(vi);
+        } else if tab.selected.len() > 1 && tab.selected.contains(&vi) {
+            // まとめてドラッグできるよう、選択はボタンを離すまで保つ。
+            tab.cursor = Some(vi);
+            collapse = tab.entry(vi).map(|e| (gi, tab.id, e.path.clone()));
         } else {
             tab.select_only(vi);
             let (tab_id, entry) = (tab.id, tab.entry(vi).cloned());
             let offset = self.groups[gi].chain().scroll.offset().x;
             self.last_click = entry.map(|entry| RowClick { group: gi, tab_id, entry, offset });
         }
+        let tab = self.tab();
+        let paths = if tab.selected.contains(&vi) && !tab.selected_entries().iter().any(|e| e.is_drive) {
+            tab.selected_paths()
+        } else {
+            Vec::new()
+        };
+        self.press = Some(Press { at: ev.position, paths, collapse });
         self.after_selection(cx);
     }
 
@@ -1010,7 +1068,7 @@ impl Render for Workspace {
             .font_family(self.settings.font_family.clone())
             .text_size(px(self.settings.font_size))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_resize(cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.on_root_mouse_up(cx)))
             .on_action(cx.listener(Self::command_palette))
             .on_action(cx.listener(Self::go_to_folder))
             .on_action(cx.listener(Self::toggle_sidebar))
@@ -1041,6 +1099,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::filter))
             .on_action(cx.listener(Self::toggle_hidden))
             .on_action(cx.listener(Self::toggle_details))
+            .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::column_left))
             .on_action(cx.listener(Self::column_right))
             .on_action(cx.listener(Self::select_up))

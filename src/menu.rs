@@ -337,6 +337,9 @@ impl Workspace {
                 .hint(keys(&PasteFiles))
                 .enabled(is_folder && shell::clipboard_has_files())
                 .separated(),
+            MenuItem::new(t("cmd_undo"), |this, w, cx| this.undo(&Undo, w, cx))
+                .hint(keys(&Undo))
+                .enabled(!self.undo_stack.is_empty()),
             MenuItem::new(t("cmd_select_all"), |this, w, cx| this.select_all_items(&SelectAllItems, w, cx))
                 .hint(keys(&SelectAllItems))
                 .enabled(count > 0),

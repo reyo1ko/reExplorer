@@ -15,17 +15,22 @@ build = "build.rs"
 anyhow = "1.0.105"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "7.0.0"
+# Shift_JIS のテキストを読む
+encoding_rs = "0.8"
 futures = "0.3"
 gpui = { version = "0.3.0", features = ["windows-manifest"] }
 # 総合窓口の gpui_platform は、使わない Web 版の部品が office-render と両立しない版を求めるので使わない
 gpui_platform_windows = "0.3.0"
 image = { version = "0.25", default-features = false }
-# xlsx / pptx の描画。隣に clone した re-office-peak（アプリ名 reOfficePeak）を使う
-office-render = { path = "../re-office-peak/crates/office-render" }
+# xlsx / pptx の描画。re-office-peak（アプリ名 reOfficePeak）の部品を、コミットを指定して使う。
+# PDF と旧形式（.xls / .ppt）はプレビューしないので、組み込まない
+office-render = { git = "https://github.com/reyo1ko/re-office-peak", rev = "761e3c95f41569b257a3beb4279f23dc765168cd", default-features = false }
 raw-window-handle = "0.6"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 unicode-segmentation = "1.12"
+# windows の implement マクロが名前で参照する
+windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -39,8 +44,12 @@ windows = { version = "0.62", features = [
     "Win32_System_Registry",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
 
 [build-dependencies]
 embed-resource = "3"

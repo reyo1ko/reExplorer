@@ -19,6 +19,8 @@ pub struct Entry {
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub hidden: bool,
+    /// シンボリックリンクかジャンクション。
+    pub is_link: bool,
 }
 
 impl Entry {
@@ -52,8 +54,9 @@ pub fn read_dir(path: &Path) -> std::io::Result<Vec<Entry>> {
         let Ok(item) = item else { continue };
         let name = item.file_name().to_string_lossy().into_owned();
         let p = item.path();
-        // シンボリックリンク先のメタデータを優先し、失敗したらリンク自体の情報を使う。
-        let meta = std::fs::metadata(&p).or_else(|_| item.metadata());
+        // リンクだけは先を調べ、失敗したらリンク自体の情報を使う。ほかは一覧と一緒に届いた情報で足りる。
+        let is_link = item.file_type().is_ok_and(|t| t.is_symlink());
+        let meta = if is_link { std::fs::metadata(&p).or_else(|_| item.metadata()) } else { item.metadata() };
         let (is_dir, size, modified, attrs) = match meta {
             Ok(m) => (m.is_dir(), if m.is_dir() { 0 } else { m.len() }, m.modified().ok(), attributes(&m)),
             Err(_) => (false, 0, None, 0),
@@ -66,9 +69,38 @@ pub fn read_dir(path: &Path) -> std::io::Result<Vec<Entry>> {
             size,
             modified,
             hidden: attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0,
+            is_link,
         });
     }
     Ok(out)
+}
+
+/// 読み込みに失敗した理由。
+pub struct LoadError {
+    pub message: String,
+    /// フォルダがなくなっている（ネットワークにつながらない場合などは含まない）。
+    pub missing: bool,
+}
+
+/// 読み込んだ中身と、そのときのフォルダの更新日時。
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    pub stamp: Option<SystemTime>,
+}
+
+pub fn load(path: &Path) -> Result<Listing, LoadError> {
+    // 読んでいる間の変更を見落とさないよう、日時は先に調べる。
+    let stamp = stamp(path);
+    match read_dir(path) {
+        Ok(entries) => Ok(Listing { entries, stamp }),
+        // 2 = ファイルがない、3 = パスがない
+        Err(e) => Err(LoadError { missing: matches!(e.raw_os_error(), Some(2 | 3)), message: e.to_string() }),
+    }
+}
+
+/// フォルダの更新日時。項目が増えたり減ったり、名前が変わったりすると変わる。
+pub fn stamp(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 #[cfg(windows)]
@@ -89,9 +121,7 @@ pub fn drives() -> Vec<Entry> {
             path: PathBuf::from(&root),
             is_dir: true,
             is_drive: true,
-            size: 0,
-            modified: None,
-            hidden: false,
+            ..Default::default()
         })
         .collect()
 }
@@ -271,6 +301,35 @@ pub fn display_name(path: &Path) -> String {
     }
 }
 
+/// テスト用の空のフォルダ。終わると消える。
+#[cfg(test)]
+pub fn test_dir(name: &str) -> TestDir {
+    let dir = std::env::temp_dir().join(format!("reExplorer-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // 短い形（8.3）の名前のままだと、シェルが返すパスと一致しない。
+    let full = std::fs::canonicalize(&dir).unwrap();
+    TestDir(PathBuf::from(full.to_string_lossy().trim_start_matches(r"\\?\")))
+}
+
+#[cfg(test)]
+pub struct TestDir(PathBuf);
+
+#[cfg(test)]
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,10 +376,8 @@ mod tests {
             name: n.into(),
             path: n.into(),
             is_dir: d,
-            is_drive: false,
             size: s,
-            modified: None,
-            hidden: false,
+            ..Default::default()
         };
         let mut v = vec![e("b.txt", false, 1), e("z", true, 0), e("a.txt", false, 5)];
         sort_entries(&mut v, SortKey::Size, false);

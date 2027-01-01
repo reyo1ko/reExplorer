@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
+    ExternalPaths,
     AnyElement, Context, Entity, MouseButton, MouseDownEvent, SharedString, Task,
     UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
@@ -75,8 +76,9 @@ fn quick_access() -> Vec<(&'static str, &'static str, Option<PathBuf>)> {
 pub struct SearchState {
     pub input: Entity<TextInput>,
     pub root: PathBuf,
-    shared: Arc<Mutex<Vec<PathBuf>>>,
-    pub results: Vec<PathBuf>,
+    shared: Arc<Mutex<Vec<(PathBuf, bool)>>>,
+    /// 見つかった場所と、フォルダかどうか。
+    pub results: Vec<(PathBuf, bool)>,
     pub running: bool,
     pub limit_hit: bool,
     cancel: Arc<AtomicBool>,
@@ -100,7 +102,7 @@ impl SearchState {
     }
 }
 
-fn walk(root: PathBuf, needle: String, show_hidden: bool, out: Arc<Mutex<Vec<PathBuf>>>, cancel: Arc<AtomicBool>) -> bool {
+fn walk(root: PathBuf, needle: String, show_hidden: bool, out: Arc<Mutex<Vec<(PathBuf, bool)>>>, cancel: Arc<AtomicBool>) -> bool {
     let mut stack = vec![root];
     let mut count = 0;
     while let Some(dir) = stack.pop() {
@@ -113,13 +115,14 @@ fn walk(root: PathBuf, needle: String, show_hidden: bool, out: Arc<Mutex<Vec<Pat
                 continue;
             }
             if e.name.to_lowercase().contains(&needle) {
-                out.lock().unwrap().push(e.path.clone());
+                out.lock().unwrap().push((e.path.clone(), e.is_dir));
                 count += 1;
                 if count >= SEARCH_LIMIT {
                     return true;
                 }
             }
-            if e.is_dir {
+            // リンクの先へは進まない（循環していると終わらない）。
+            if e.is_dir && !e.is_link {
                 stack.push(e.path);
             }
         }
@@ -318,6 +321,7 @@ impl Workspace {
                             let expanded = this.tree.expanded.contains(path);
                             let active = *path == active_path;
                             let p_click = path.clone();
+                            let p_drop = path.clone();
                             let depth = *depth;
                             let tip = path.to_string_lossy().into_owned();
                             div()
@@ -332,6 +336,10 @@ impl Workspace {
                                 .when(active, |d| d.bg(th.selection_inactive))
                                 .hover(|d| d.bg(th.hover))
                                 .tooltip(tooltip(tip))
+                                .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme().selection))
+                                .on_drop(cx.listener(move |this, files: &ExternalPaths, window, cx| {
+                                    this.drop_files(files.paths(), &p_drop, window, cx);
+                                }))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -385,6 +393,7 @@ impl Workspace {
             .children(favorites.into_iter().enumerate().map(|(i, path)| {
                 let p1 = path.clone();
                 let p2 = path.clone();
+                let p3 = path.clone();
                 let label = fs::display_name(&path);
                 let active = path == active_path;
                 div()
@@ -398,6 +407,10 @@ impl Workspace {
                     .when(active, |d| d.bg(th.selection_inactive))
                     .hover(|d| d.bg(th.hover))
                     .tooltip(tooltip(path.to_string_lossy().into_owned()))
+                    .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme().selection))
+                    .on_drop(cx.listener(move |this, files: &ExternalPaths, window, cx| {
+                        this.drop_files(files.paths(), &p3, window, cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -494,21 +507,16 @@ impl Workspace {
                         let th = theme();
                         range
                             .map(|ix| {
-                                let p = results[ix].clone();
+                                let (p, is_dir) = results[ix].clone();
                                 let name = fs::display_name(&p);
                                 let parent = p.parent().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-                                let is_dir = p.is_dir();
                                 let (ic, color) = if is_dir {
                                     (icons::path("folder"), th.folder)
                                 } else {
                                     let e = Entry {
                                         name: name.clone(),
                                         path: p.clone(),
-                                        is_dir: false,
-                                        is_drive: false,
-                                        size: 0,
-                                        modified: None,
-                                        hidden: false,
+                                        ..Default::default()
                                     };
                                     icons::icon_for(&e)
                                 };
@@ -540,5 +548,27 @@ impl Workspace {
                 .flex_1(),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_does_not_follow_links() {
+        let d = fs::test_dir("search");
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        std::fs::write(d.join("a/b/見積.txt"), "x").unwrap();
+        // 親を指すジャンクション。作るのに管理者の権限は要らない。
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([d.join("a").join("b").join("loop"), d.join("a")])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let out = Arc::new(Mutex::new(Vec::new()));
+        assert!(!walk(d.to_path_buf(), "見積".into(), true, out.clone(), Default::default()));
+        assert_eq!(out.lock().unwrap().len(), 1);
     }
 }

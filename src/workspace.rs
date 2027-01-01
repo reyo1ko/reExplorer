@@ -6,20 +6,26 @@ use std::time::{Duration, Instant};
 
 use futures::future::{Either, select};
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, Pixels, ScrollHandle, Subscription, Task, Window,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, Pixels, Point, PromptLevel, ScrollHandle, Subscription, Task, Window,
 };
 
 use crate::actions::*;
-use crate::fs::{self, Entry, SortKey};
+use crate::fileop::{self, FileOp};
+use crate::fs::{self, Entry, Listing, LoadError, SortKey};
 use crate::i18n::t;
 use crate::menu::ContextMenuState;
 use crate::palette::{Palette, PaletteMode};
 use crate::preview::PreviewState;
 use crate::settings::{Session, SessionGroup, Settings};
-use crate::shell::{self, FileOp};
+use crate::shell;
 use crate::sidebar::{SearchState, TreeState};
 use crate::tab::{Chain, Tab};
 use crate::text_input::{InputEvent, TextInput};
+
+/// 続けて開いた列は、選択が落ち着くまでこの時間だけ読み込みを待つ。
+const SETTLE: Duration = Duration::from_millis(150);
+/// これより多くのファイルを一度に開くときは確かめる。
+const OPEN_MANY: usize = 10;
 
 /// 画面を分割できる数。
 pub const MAX_GROUPS: usize = 4;
@@ -88,7 +94,6 @@ pub enum ResizeKind {
     Preview,
     /// グループ i と i+1 の境界
     Group(usize),
-    /// 列 i の右端
     /// 連なりの列の右端。`width` は、つかんだときの名前の部分の幅。
     /// `step` は、幅を 1 変えたときに境界が動く量（右端に寄せて表示しているときは負）。
     Column { width: f32, step: f32 },
@@ -100,6 +105,14 @@ pub struct RowClick {
     pub entry: Entry,
     /// 押したときの横スクロール位置。
     pub offset: Pixels,
+}
+
+/// 一覧の行を押して、まだ離していない状態。動かすとドラッグになる。
+pub struct Press {
+    pub at: Point<Pixels>,
+    pub paths: Vec<PathBuf>,
+    /// 複数選択の中の 1 つを押したとき：ドラッグせずに離したら、それだけを選ぶ（グループ、列、項目）。
+    pub collapse: Option<(usize, u64, PathBuf)>,
 }
 
 pub struct Resize {
@@ -136,13 +149,23 @@ pub struct Workspace {
     pub resize: Option<Resize>,
     /// 直前に 1 回だけ押した行。ダブルクリックの途中で列がずれても、この行を開く。
     pub last_click: Option<RowClick>,
+    pub press: Option<Press>,
+    /// 取り消せる操作（新しいものが後ろ）。
+    pub undo_stack: Vec<fileop::Undo>,
+    undoing: bool,
+    window_active: bool,
+    /// 更新日時を調べている途中のフォルダ。つながらない場所を何度も調べないために覚える。
+    polling: HashSet<PathBuf>,
+    last_child: Option<Instant>,
+    goto_task: Option<Task<()>>,
+    _poll: Task<()>,
     typeahead: (String, Instant),
     load_tasks: HashMap<u64, Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
-    pub fn new(restore: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
         let palette_input = cx.new(|cx| TextInput::new("", cx));
         let address_input = cx.new(|cx| TextInput::new(t("path_placeholder"), cx));
@@ -157,13 +180,31 @@ impl Workspace {
             cx.subscribe_in(&rename_input, window, Self::on_rename_input),
             cx.subscribe_in(&search_input, window, Self::on_search_input),
             cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active() {
+                this.window_active = window.is_window_active();
+                if this.window_active {
+                    this.reload_settings(window, cx);
                     this.refresh_visible_tabs(cx);
                 } else if this.menu.take().is_some() {
                     cx.notify();
                 }
             }),
         ];
+
+        // フォルダを監視する代わりに、更新日時を定期的に調べる。監視でフォルダを開いたままにすると、
+        // ほかのアプリがその親フォルダの名前を変えられなくなる。
+        let poll = cx.spawn(async move |this, cx| {
+            for tick in 0u32.. {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let ok = this.update(cx, |this, cx| {
+                    if this.window_active || tick % 5 == 0 {
+                        this.poll_folders(cx);
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
 
         let mut ws = Self {
             focus_handle: cx.focus_handle(),
@@ -186,6 +227,14 @@ impl Workspace {
             preview: PreviewState::default(),
             resize: None,
             last_click: None,
+            press: None,
+            undo_stack: Vec::new(),
+            undoing: false,
+            window_active: true,
+            polling: HashSet::new(),
+            last_child: None,
+            goto_task: None,
+            _poll: poll,
             typeahead: (String::new(), Instant::now()),
             load_tasks: HashMap::new(),
             groups: Vec::new(),
@@ -195,18 +244,17 @@ impl Workspace {
             _subscriptions: subscriptions,
         };
 
-        let session = if restore && ws.settings.restore_session { Session::load() } else { Session::default() };
+        let session = if ws.settings.restore_session { session } else { Session::default() };
         ws.recent = session.recent.clone();
         ws.vertical_split = session.vertical_split;
         for g in session.groups.iter().take(4) {
-            let exists = |p: &PathBuf| p.as_os_str().is_empty() || p.is_dir();
+            // つながらない場所があっても起動を止めないよう、あるかどうかは読み込みの結果で分かる（finish_load）。
             let tabs: Vec<Chain> = g
                 .tabs
                 .iter()
                 .enumerate()
-                .filter(|(_, root)| exists(root))
                 .map(|(i, root)| {
-                    let deep = g.columns.get(i).filter(|p| exists(p)).unwrap_or(root);
+                    let deep = g.columns.get(i).unwrap_or(root);
                     Chain::restore(root.clone(), deep.clone())
                 })
                 .collect();
@@ -273,6 +321,10 @@ impl Workspace {
 
     /// グループ `gi` の操作中の列（または `tab_id` の列）を読み込む。
     pub fn load_tab(&mut self, gi: usize, tab_id: Option<u64>, cx: &mut Context<Self>) {
+        self.load_tab_after(gi, tab_id, None, cx);
+    }
+
+    fn load_tab_after(&mut self, gi: usize, tab_id: Option<u64>, wait: Option<Duration>, cx: &mut Context<Self>) {
         let Some(group) = self.groups.get_mut(gi) else { return };
         let active = group.tab().id;
         let id = tab_id.unwrap_or(active);
@@ -287,7 +339,10 @@ impl Workspace {
         }
         let bg = cx.background_executor().clone();
         let task = cx.spawn(async move |this, cx| {
-            let read = bg.spawn(async move { fs::read_dir(&path).map_err(|e| e.to_string()) });
+            if let Some(wait) = wait {
+                bg.timer(wait).await;
+            }
+            let read = bg.spawn(async move { fs::load(&path) });
             let result = match select(read, bg.timer(Duration::from_millis(200))).await {
                 Either::Left((result, _)) => result,
                 Either::Right((_, read)) => {
@@ -306,7 +361,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn finish_load(&mut self, id: u64, generation: u64, result: Result<Vec<Entry>, String>, cx: &mut Context<Self>) {
+    fn finish_load(&mut self, id: u64, generation: u64, result: Result<Listing, LoadError>, cx: &mut Context<Self>) {
         self.load_tasks.remove(&id);
         let show_hidden = self.settings.show_hidden;
         let Some((gi, ti, k)) = self.groups.iter().enumerate().find_map(|(gi, g)| {
@@ -314,20 +369,29 @@ impl Workspace {
         }) else {
             return;
         };
-        let tab = &mut self.groups[gi].tabs[ti].views[k];
-        if tab.load_gen != generation {
+        let chain = &mut self.groups[gi].tabs[ti];
+        if chain.views[k].load_gen != generation {
             return;
         }
+        if k == 0 && std::mem::take(&mut chain.restored) && result.as_ref().is_err_and(|e| e.missing) {
+            self.drop_missing_tab(gi, ti, cx);
+            return;
+        }
+        let tab = &mut self.groups[gi].tabs[ti].views[k];
         let ok = result.is_ok();
         match result {
-            Ok(entries) => tab.set_entries(entries, show_hidden),
+            Ok(listing) => {
+                tab.set_entries(listing.entries, show_hidden);
+                tab.stamp = listing.stamp;
+            }
             Err(e) => {
                 tab.loading = false;
                 tab.loaded_once = true;
                 tab.entries.clear();
                 tab.visible.clear();
                 tab.selected.clear();
-                tab.error = Some(e);
+                tab.stamp = None;
+                tab.error = Some(e.message);
             }
         }
         if std::mem::take(&mut tab.select_first) && tab.selected.is_empty() {
@@ -354,7 +418,10 @@ impl Workspace {
             self.forget_closed_views();
         }
         if let Some(id) = child {
-            self.load_tab(gi, Some(id), cx);
+            // 矢印キーで通り過ぎるだけのフォルダは読まない。1 回だけの選択は待たせない。
+            let wait = self.last_child.is_some_and(|t| t.elapsed() < SETTLE).then_some(SETTLE);
+            self.last_child = Some(Instant::now());
+            self.load_tab_after(gi, Some(id), wait, cx);
         }
     }
 
@@ -371,9 +438,87 @@ impl Workspace {
         if self.rename.is_some() {
             return;
         }
+        // 操作中の列は読み直し、ほかの列は変わったものだけを読み直す。
         for gi in 0..self.groups.len() {
-            self.load_chain(gi, cx);
+            self.load_tab(gi, None, cx);
         }
+        self.poll_folders(cx);
+    }
+
+    /// 表示中の列のフォルダが変わっていたら読み直す。
+    fn poll_folders(&mut self, cx: &mut Context<Self>) {
+        if self.rename.is_some() {
+            return;
+        }
+        let paths: HashSet<PathBuf> = self
+            .groups
+            .iter()
+            .flat_map(|g| &g.chain().views)
+            .filter(|v| v.loaded_once && !v.loading && !v.path.as_os_str().is_empty())
+            .map(|v| v.path.clone())
+            .collect();
+        for path in paths {
+            if !self.polling.insert(path.clone()) {
+                continue;
+            }
+            let bg = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                let p = path.clone();
+                let stamp = bg.spawn(async move { fs::stamp(&p) }).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.polling.remove(&path);
+                    if this.rename.is_some() {
+                        return;
+                    }
+                    let changed = |v: &&Tab| v.path == path && v.loaded_once && !v.loading && v.stamp != stamp;
+                    let stale: Vec<(usize, u64)> = this
+                        .groups
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(gi, g)| g.chain().views.iter().filter(changed).map(move |v| (gi, v.id)))
+                        .collect();
+                    if !stale.is_empty() {
+                        this.tree.invalidate(std::slice::from_ref(&path));
+                    }
+                    for (gi, id) in stale {
+                        this.load_tab(gi, Some(id), cx);
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// 設定ファイルがほかで変わっていたら反映する。
+    fn reload_settings(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let hidden = self.settings.show_hidden;
+        if !self.settings.reload() {
+            return;
+        }
+        crate::i18n::set_language(&self.settings.language);
+        crate::theme::apply(&self.settings.theme);
+        shell::sync_title_bar(window);
+        if self.settings.show_hidden != hidden {
+            self.apply_hidden(cx);
+        }
+        cx.refresh_windows();
+    }
+
+    /// 前回の続きのタブのうち、フォルダがなくなっていたものを閉じる。
+    fn drop_missing_tab(&mut self, gi: usize, ti: usize, cx: &mut Context<Self>) {
+        let group = &mut self.groups[gi];
+        if group.tabs.len() > 1 {
+            group.tabs.remove(ti);
+            if group.active > ti || group.active >= group.tabs.len() {
+                group.active -= 1;
+            }
+        } else {
+            group.tabs[0] = Chain::new(dirs::home_dir().unwrap_or_default());
+        }
+        self.forget_closed_views();
+        self.load_chain(gi, cx);
+        self.sync_filter_input(cx);
+        self.show_toast(t("folder_gone").into(), false, cx);
     }
 
     /// `dirs` のいずれかを表示しているタブを再読み込みする。
@@ -401,6 +546,24 @@ impl Workspace {
         chain.preview = false;
         chain.navigate(path);
         self.enter_chain(window, cx);
+    }
+
+    /// 入力された場所へ移る。つながらない場所で画面が止まらないよう、あるかどうかは裏で調べる。
+    pub fn go_to_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().clone();
+        self.goto_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let p = path.clone();
+            let is_dir = bg.spawn(async move { std::fs::metadata(&p).map(|m| m.is_dir()).ok() }).await;
+            let _ = this.update_in(cx, |this, window, cx| match is_dir {
+                Some(true) => this.navigate(path, window, cx),
+                Some(false) => {
+                    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                    this.navigate(dir, window, cx);
+                    this.tab_mut().pending_select = Some(path);
+                }
+                None => this.show_toast(format!("{}: {}", t("not_found"), path.display()), true, cx),
+            });
+        }));
     }
 
     /// タブの列を並べ替えた後の共通処理：読み込みとフォーカス。
@@ -601,7 +764,8 @@ impl Workspace {
 
     pub fn begin_rename(&mut self, gi: usize, tab_id: u64, path: PathBuf, cx: &mut Context<Self>) {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let is_dir = path.is_dir();
+        let view = self.groups.get_mut(gi).and_then(|g| g.view_mut(tab_id));
+        let is_dir = view.is_some_and(|v| v.entries.iter().any(|e| e.is_dir && e.path == path));
         let stem_end = if is_dir { name.len() } else { name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len()) };
         self.rename = Some(RenameState { group: gi, tab_id, path });
         self.focus_rename = true;
@@ -620,21 +784,32 @@ impl Workspace {
         }
         let Some(dir) = state.path.parent().map(Path::to_path_buf) else { return };
         let target = dir.join(&new_name);
-        // 大文字小文字だけの変更は許可する。
-        let case_only = new_name.to_lowercase() == old_name.to_lowercase();
-        if target.exists() && !case_only {
-            self.show_toast(format!("{}: {new_name}", t("rename_failed")), true, cx);
-            return;
-        }
-        match std::fs::rename(&state.path, &target) {
-            Ok(()) => {
-                if let Some(tab) = self.groups.get_mut(state.group).and_then(|g| g.view_mut(state.tab_id)) {
-                    tab.pending_select = Some(target);
-                }
-                self.refresh_paths(&[dir], cx);
+        let (gi, id) = (state.group, state.tab_id);
+        let work = fileop::spawn(move || {
+            // 大文字と小文字だけの変更は許す。
+            let case_only = new_name.to_lowercase() == old_name.to_lowercase();
+            if target.symlink_metadata().is_ok() && !case_only {
+                anyhow::bail!("{}: {new_name}", t("name_taken"));
             }
-            Err(e) => self.show_toast(format!("{}: {e}", t("rename_failed")), true, cx),
-        }
+            std::fs::rename(&state.path, &target)?;
+            Ok((state.path, target))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok((old, new)) => {
+                        if let Some(tab) = this.groups.get_mut(gi).and_then(|g| g.view_mut(id)) {
+                            tab.pending_select = Some(new.clone());
+                        }
+                        this.push_undo(fileop::Undo::MoveBack(vec![(new, old)]));
+                    }
+                    Err(e) => this.show_toast(format!("{}: {e}", t("rename_failed")), true, cx),
+                }
+                this.refresh_paths(&[dir], cx);
+            });
+        })
+        .detach();
     }
 
     // ------------------------------------------------------------------
@@ -662,16 +837,7 @@ impl Workspace {
         match ev {
             InputEvent::Confirm => {
                 let text = input.read(cx).text();
-                let path = fs::expand_path(&text);
-                if path.is_dir() {
-                    self.navigate(path, window, cx);
-                } else if path.is_file() {
-                    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-                    self.navigate(dir, window, cx);
-                    self.tab_mut().pending_select = Some(path);
-                } else {
-                    self.show_toast(format!("{}: {text}", t("not_found")), true, cx);
-                }
+                self.go_to_path(fs::expand_path(&text), window, cx);
             }
             InputEvent::Cancel | InputEvent::Blur => {
                 self.address_editing = false;
@@ -727,31 +893,119 @@ impl Workspace {
     // ------------------------------------------------------------------
     // ファイル操作
 
-    fn run_file_op(
+    fn run_file_op(&mut self, op: FileOp, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_file_op_then(op, window, cx, |_, _| {});
+    }
+
+    /// 操作を専用のスレッドで行い、終わったら関係する列を読み直す。`done` には最後まで済んだかどうかを渡す。
+    fn run_file_op_then(
         &mut self,
         op: FileOp,
-        from: Vec<PathBuf>,
-        to: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, bool) + 'static,
     ) {
+        let (from, to) = match &op {
+            FileOp::Copy { from, to } | FileOp::Move { from, to } => (from, Some(to)),
+            FileOp::Recycle(from) | FileOp::Delete { paths: from, .. } => (from, None),
+        };
         if from.is_empty() {
             return;
         }
+        let mut dirs: HashSet<PathBuf> = from.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+        dirs.extend(to.cloned());
         let owner = self.hwnd(window);
-        let mut affected: HashSet<PathBuf> = from.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
-        if let Some(t) = &to {
-            affected.insert(t.clone());
-        }
-        let bg = cx.background_executor().clone();
+        let work = fileop::spawn(move || fileop::run(owner, &op));
         cx.spawn(async move |this, cx| {
-            let result = bg.spawn(async move { shell::file_operation(owner, op, &from, to.as_deref()) }).await;
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                done(this, result.as_ref().is_ok_and(|r| !r.aborted));
+                match result {
+                    Ok(r) => {
+                        if let Some(undo) = r.undo {
+                            this.push_undo(undo);
+                        }
+                    }
+                    Err(e) => this.show_toast(format!("{}: {e}", t("op_failed")), true, cx),
+                }
+                this.refresh_paths(&dirs.into_iter().collect::<Vec<_>>(), cx);
+            });
+        })
+        .detach();
+    }
+
+    fn push_undo(&mut self, undo: fileop::Undo) {
+        self.undo_stack.push(undo);
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    /// 直前のファイル操作を元に戻す。
+    pub fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.undoing {
+            return;
+        }
+        let Some(last) = self.undo_stack.pop() else {
+            self.show_toast(t("undo_none").into(), false, cx);
+            return;
+        };
+        self.undoing = true;
+        let owner = self.hwnd(window);
+        let step = last.clone();
+        let work = fileop::spawn(move || fileop::undo(owner, &step));
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.undoing = false;
+                let dirs = last.dirs();
+                match result {
+                    Ok(true) => this.show_toast(t("undo_done").into(), false, cx),
+                    // 途中でやめたか失敗したときは、もう一度試せるように残す。
+                    Ok(false) => this.undo_stack.push(last),
+                    Err(e) => {
+                        this.undo_stack.push(last);
+                        this.show_toast(format!("{}: {e}", t("op_failed")), true, cx);
+                    }
+                }
+                this.refresh_paths(&dirs, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 落とされたファイルを `dir` に入れる。Explorer と同じく、同じドライブなら移動、違えばコピー。
+    /// Ctrl でコピー、Shift で移動にできる。
+    pub fn drop_files(&mut self, files: &[PathBuf], dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if dir.as_os_str().is_empty() || files.is_empty() {
+            return;
+        }
+        let same_drive = files.iter().all(|f| {
+            let drive = |p: &Path| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase());
+            drive(f) == drive(dir)
+        });
+        let (from, to) = (files.to_vec(), dir.to_path_buf());
+        let op = match shell::modifier_keys() {
+            (true, _) => FileOp::Copy { from, to },
+            (false, true) => FileOp::Move { from, to },
+            _ if same_drive => FileOp::Move { from, to },
+            _ => FileOp::Copy { from, to },
+        };
+        self.run_file_op(op, window, cx);
+    }
+
+    /// 押したまま動かした項目を、ほかの列やアプリへ落とせるようにする。
+    pub fn start_drag(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = self.hwnd(window);
+        // ドラッグの間はモーダルなメッセージループが回るので、gpui の更新処理の外で始める。
+        cx.spawn(async move |this, cx| {
+            let result = shell::drag_files(owner, &paths);
             let _ = this.update(cx, |this, cx| {
                 if let Err(e) = result {
                     this.show_toast(format!("{}: {e}", t("op_failed")), true, cx);
                 }
-                let dirs: Vec<PathBuf> = affected.into_iter().collect();
-                this.refresh_paths(&dirs, cx);
+                let dirs: HashSet<PathBuf> = paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+                this.refresh_paths(&dirs.into_iter().collect::<Vec<_>>(), cx);
             });
         })
         .detach();
@@ -762,28 +1016,37 @@ impl Workspace {
         if p.as_os_str().is_empty() { None } else { Some(p.clone()) }
     }
 
-    fn create_new(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn create_new(&mut self, folder: bool, cx: &mut Context<Self>) {
         let Some(dir) = self.current_dir_for_ops() else { return };
-        let name = if folder {
-            fs::unique_name(&dir, t("new_folder_name"), None)
-        } else {
-            fs::unique_name(&dir, t("new_file_name"), Some("txt"))
-        };
-        let path = dir.join(&name);
-        let result = if folder { std::fs::create_dir(&path) } else { std::fs::File::create_new(&path).map(|_| ()) };
-        match result {
-            Ok(()) => {
-                let tab = self.tab_mut();
-                tab.pending_select = Some(path);
-                tab.pending_rename = true;
-                tab.filter.clear();
-                tab.filter_open = false;
-                let g = self.active_group;
-                self.load_tab(g, None, cx);
-                self.focus_list(window, cx);
+        let (gi, id) = (self.active_group, self.tab().id);
+        let work = fileop::spawn(move || {
+            let (base, ext) = if folder { (t("new_folder_name"), None) } else { (t("new_file_name"), Some("txt")) };
+            let path = dir.join(fs::unique_name(&dir, base, ext));
+            if folder {
+                std::fs::create_dir(&path)?;
+            } else {
+                std::fs::File::create_new(&path)?;
             }
-            Err(e) => self.show_toast(format!("{}: {e}", t("op_failed")), true, cx),
-        }
+            Ok(path)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(path) => {
+                    this.push_undo(fileop::Undo::Recycle(vec![path.clone()]));
+                    if let Some(tab) = this.groups.get_mut(gi).and_then(|g| g.view_mut(id)) {
+                        tab.pending_select = Some(path);
+                        tab.pending_rename = true;
+                        tab.filter.clear();
+                        tab.filter_open = false;
+                        this.load_tab(gi, Some(id), cx);
+                    }
+                }
+                Err(e) => this.show_toast(format!("{}: {e}", t("op_failed")), true, cx),
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub fn show_shell_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -849,7 +1112,7 @@ impl Workspace {
         }
     }
 
-    pub fn save_session(&self, window: &Window) {
+    pub fn save_session(&mut self, window: &Window) {
         self.session(window).save();
         self.settings.save();
     }
@@ -919,7 +1182,7 @@ impl Workspace {
     pub fn toggle_preview(&mut self, _: &TogglePreview, _: &mut Window, cx: &mut Context<Self>) {
         self.settings.preview_visible = !self.settings.preview_visible;
         self.settings.save();
-        self.close_office_preview(cx);
+        self.release_preview(cx);
         self.preview = PreviewState::default();
         self.update_preview(cx);
         cx.notify();
@@ -1065,6 +1328,9 @@ impl Workspace {
     pub fn toggle_hidden(&mut self, _: &ToggleHidden, _: &mut Window, cx: &mut Context<Self>) {
         self.settings.show_hidden = !self.settings.show_hidden;
         self.settings.save();
+        self.apply_hidden(cx);
+    }
+    fn apply_hidden(&mut self, cx: &mut Context<Self>) {
         let show = self.settings.show_hidden;
         for tab in self.groups.iter_mut().flat_map(|g| &mut g.tabs).flat_map(|c| &mut c.views) {
             tab.refilter(show);
@@ -1153,9 +1419,19 @@ impl Workspace {
         if let [single] = entries.as_slice() {
             self.open_entry(single, true, window, cx);
         } else {
-            for e in entries.iter().filter(|e| !e.is_dir) {
-                let _ = shell::open(&e.path);
+            let files: Vec<PathBuf> = entries.into_iter().filter(|e| !e.is_dir).map(|e| e.path).collect();
+            if files.len() <= OPEN_MANY {
+                files.iter().for_each(|f| drop(shell::open(f)));
+                return;
             }
+            let message = t("open_many").replace("{}", &files.len().to_string());
+            let answer = window.prompt(PromptLevel::Info, &message, None, &[t("open_many_yes"), t("cancel")], cx);
+            cx.spawn(async move |_, _| {
+                if answer.await == Ok(0) {
+                    files.iter().for_each(|f| drop(shell::open(f)));
+                }
+            })
+            .detach();
         }
     }
     pub fn open_selected_in_new_tab(&mut self, _: &OpenInNewTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -1202,19 +1478,27 @@ impl Workspace {
         let Some(dir) = self.current_dir_for_ops() else { return };
         let owner = self.hwnd(window);
         let Some((files, cut)) = shell::clipboard_get_files(owner) else { return };
-        if cut {
-            shell::clipboard_clear(owner);
-        }
+        let sequence = shell::clipboard_sequence();
         self.tab_mut().pending_select = files.first().and_then(|f| f.file_name()).map(|n| dir.join(n));
-        self.run_file_op(if cut { FileOp::Move } else { FileOp::Copy }, files, Some(dir), window, cx);
+        if !cut {
+            self.run_file_op(FileOp::Copy { from: files, to: dir }, window, cx);
+            return;
+        }
+        // 取り消したり失敗したりしたときにもう一度貼り付けられるよう、移動が済んでから空にする。
+        self.run_file_op_then(FileOp::Move { from: files, to: dir }, window, cx, move |_, finished| {
+            if finished && shell::clipboard_sequence() == sequence {
+                shell::clipboard_clear(owner);
+            }
+        });
     }
     pub fn delete_files(&mut self, _: &DeleteFiles, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.tab().selected_paths();
-        self.run_file_op(FileOp::Recycle, paths, None, window, cx);
+        self.run_file_op(FileOp::Recycle(paths), window, cx);
     }
     pub fn delete_permanently(&mut self, _: &DeletePermanently, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.tab().selected_paths();
-        self.run_file_op(FileOp::DeletePermanently, paths, None, window, cx);
+        let confirm = self.settings.confirm_permanent_delete;
+        self.run_file_op(FileOp::Delete { paths, confirm }, window, cx);
     }
     pub fn rename_action(&mut self, _: &Rename, _: &mut Window, cx: &mut Context<Self>) {
         let gi = self.active_group;
@@ -1225,10 +1509,12 @@ impl Workspace {
         }
     }
     pub fn new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
-        self.create_new(true, window, cx);
+        self.create_new(true, cx);
+        self.focus_list(window, cx);
     }
     pub fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
-        self.create_new(false, window, cx);
+        self.create_new(false, cx);
+        self.focus_list(window, cx);
     }
     pub fn copy_path(&mut self, _: &CopyPath, _: &mut Window, cx: &mut Context<Self>) {
         let mut paths = self.tab().selected_paths();

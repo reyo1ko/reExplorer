@@ -4,6 +4,7 @@
 #![allow(non_snake_case)]
 
 mod actions;
+mod fileop;
 mod fs;
 mod i18n;
 mod icons;
@@ -18,6 +19,8 @@ mod tab;
 mod text_input;
 mod theme;
 mod ui;
+#[cfg(test)]
+mod ui_tests;
 mod workspace;
 
 use std::rc::Rc;
@@ -56,11 +59,11 @@ pub fn open_main_window(restore: bool, cx: &mut App) {
                     .detach();
             })
             .detach();
-        let view = cx.new(|cx| Workspace::new(restore, window, cx));
+        let view = cx.new(|cx| Workspace::new(session, window, cx));
         let weak = view.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             if let Some(view) = weak.upgrade() {
-                view.read(cx).save_session(window);
+                view.update(cx, |ws, _| ws.save_session(window));
             }
             true
         });

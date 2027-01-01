@@ -1,0 +1,26 @@
+# push と pull request のたびに、警告とテストを確かめる。
+name: check
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # 互いに関係しないので並べて行う
+        command:
+          - clippy --workspace --all-targets --locked -- -D warnings
+          - test --workspace --locked
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - run: cargo ${{ matrix.command }}

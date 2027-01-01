@@ -1,4 +1,4 @@
-//! Windows シェル連携。`unsafe` はこのモジュールに閉じ込める。
+//! Windows シェル連携。`unsafe` はこのモジュールと fileop.rs に閉じ込める。
 
 use std::path::{Path, PathBuf};
 
@@ -7,26 +7,32 @@ use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, IDataObject};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    RegisterClipboardFormatW, SetClipboardData, GetClipboardSequenceNumber,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT, IDropSource};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMF_CANRENAME, CMF_NORMAL, CMINVOKECOMMANDINFO, DROPFILES, DragQueryFileW, FO_COPY, FO_DELETE,
-    FO_MOVE, FOF_ALLOWUNDO, FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION, GCS_VERBA, HDROP, IContextMenu,
-    IShellFolder, ILFindLastID, SHBindToParent, SHFILEOPSTRUCTW, SHFileOperationW, SHOP_FILEPATH,
+    CMF_CANRENAME, CMF_NORMAL, CMINVOKECOMMANDINFO, DROPFILES, DragQueryFileW, GCS_VERBA, HDROP, IContextMenu,
+    IShellFolder, ILFindLastID, SHBindToParent, SHDoDragDrop, SHOP_FILEPATH,
     SHObjectProperties, SHParseDisplayName, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, GetCursorPos, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
+    CreatePopupMenu, DestroyMenu, GetCursorPos, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenuEx,
 };
 use windows::core::{HSTRING, PCSTR, PCWSTR, PSTR, w};
+
+/// はい・いいえを尋ねる。専用のスレッドから呼ぶ。
+pub fn confirm(owner: Option<isize>, message: &str) -> bool {
+    let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
+    unsafe { MessageBoxW(Some(hwnd(owner)), &HSTRING::from(message), w!("reExplorer"), style) == IDYES }
+}
 
 /// gpui のウィンドウから HWND を取り出す。
 pub fn hwnd_of(window: &gpui::Window) -> Option<isize> {
@@ -168,58 +174,13 @@ fn multi_sz(paths: &[PathBuf]) -> Vec<u16> {
     v
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum FileOp {
-    Copy,
-    Move,
-    Recycle,
-    DeletePermanently,
-}
-
-/// コピー・移動・削除を Windows 標準の UI（進行状況・競合確認・元に戻す）で行う。
-/// 呼び出し元スレッドをブロックするので、バックグラウンドで呼ぶこと。
-/// 戻り値: 中断されたら false。
-pub fn file_operation(owner: Option<isize>, op: FileOp, from: &[PathBuf], to: Option<&Path>) -> Result<bool> {
-    ensure_com();
-    if from.is_empty() {
-        return Ok(true);
-    }
-    let from_buf = multi_sz(from);
-    let to_buf = to.map(|t| multi_sz(&[t.to_path_buf()]));
-    let (func, mut flags) = match op {
-        FileOp::Copy => (FO_COPY, FOF_ALLOWUNDO.0 | FOF_NOCONFIRMMKDIR.0),
-        FileOp::Move => (FO_MOVE, FOF_ALLOWUNDO.0 | FOF_NOCONFIRMMKDIR.0),
-        FileOp::Recycle => (FO_DELETE, FOF_ALLOWUNDO.0),
-        FileOp::DeletePermanently => (FO_DELETE, 0),
-    };
-    // 同じフォルダへのコピーは「- コピー」を付けて複製する（Explorer と同じ）。
-    if matches!(op, FileOp::Copy)
-        && let Some(t) = to
-        && from.iter().any(|f| f.parent() == Some(t))
-    {
-        flags |= FOF_RENAMEONCOLLISION.0;
-    }
-    let mut info = SHFILEOPSTRUCTW {
-        hwnd: hwnd(owner),
-        wFunc: func,
-        pFrom: PCWSTR(from_buf.as_ptr()),
-        pTo: to_buf.as_ref().map(|b| PCWSTR(b.as_ptr())).unwrap_or(PCWSTR::null()),
-        fFlags: flags as u16,
-        ..Default::default()
-    };
-    let r = unsafe { SHFileOperationW(&mut info) };
-    if r != 0 && !info.fAnyOperationsAborted.as_bool() {
-        return Err(anyhow!("SHFileOperation error 0x{r:x}"));
-    }
-    Ok(!info.fAnyOperationsAborted.as_bool())
-}
-
 fn preferred_drop_effect_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) }
 }
 
 const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
+const DROPEFFECT_LINK: u32 = 4;
 
 unsafe fn alloc_global(bytes: &[u8]) -> Result<HGLOBAL> {
     unsafe {
@@ -264,12 +225,17 @@ pub fn clipboard_set_files(owner: Option<isize>, paths: &[PathBuf], cut: bool) -
     }
 }
 
-/// クリップボードのファイル一覧と「切り取り」かどうか。
 /// 貼り付けられるファイルがクリップボードにあるか。
 pub fn clipboard_has_files() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() }
 }
 
+/// クリップボードの中身が変わるたびに増える番号。
+pub fn clipboard_sequence() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// クリップボードのファイル一覧と「切り取り」かどうか。
 pub fn clipboard_get_files(owner: Option<isize>) -> Option<(Vec<PathBuf>, bool)> {
     unsafe {
         if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() {
@@ -328,6 +294,41 @@ impl Drop for Pidl {
     }
 }
 
+/// 同じフォルダにある `paths` の、親フォルダと識別子。
+fn bind(paths: &[PathBuf]) -> Result<(IShellFolder, Vec<Pidl>)> {
+    let mut pidls = Vec::new();
+    unsafe {
+        for p in paths {
+            let mut pidl = std::ptr::null_mut();
+            SHParseDisplayName(&HSTRING::from(p.as_os_str()), None, &mut pidl, 0, None)?;
+            pidls.push(Pidl(pidl));
+        }
+        let folder = SHBindToParent(pidls[0].0, None)?;
+        Ok((folder, pidls))
+    }
+}
+
+/// `paths`（同じフォルダ内）をつかんで、ほかのアプリやこのアプリに落とせるようにする。
+/// ボタンを離すまで戻らない。このアプリに落としたときは、gpui のファイルのドロップとして届く。
+pub fn drag_files(owner: Option<isize>, paths: &[PathBuf]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        let (folder, pidls) = bind(paths)?;
+        let children: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| ILFindLastID(p.0) as *const _).collect();
+        let data: IDataObject = folder.GetUIObjectOf(hwnd(owner), &children, None)?;
+        let allowed = DROPEFFECT(DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+        SHDoDragDrop(Some(hwnd(owner)), &data, None::<&IDropSource>, allowed)?;
+    }
+    Ok(())
+}
+
+/// (Ctrl, Shift) が押されているか。ドロップの通知には含まれないので、直接調べる。
+pub fn modifier_keys() -> (bool, bool) {
+    unsafe { (GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_SHIFT.0 as i32) < 0) }
+}
+
 /// 選択項目（同じフォルダ内）に対して Windows のコンテキストメニューを表示する。
 pub fn show_context_menu(owner: Option<isize>, paths: &[PathBuf]) -> Result<ShellMenuResult> {
     ensure_com();
@@ -336,13 +337,7 @@ pub fn show_context_menu(owner: Option<isize>, paths: &[PathBuf]) -> Result<Shel
     }
     let owner_hwnd = hwnd(owner);
     unsafe {
-        let mut pidls = Vec::new();
-        for p in paths {
-            let mut pidl = std::ptr::null_mut();
-            SHParseDisplayName(&HSTRING::from(p.as_os_str()), None, &mut pidl, 0, None)?;
-            pidls.push(Pidl(pidl));
-        }
-        let folder: IShellFolder = SHBindToParent(pidls[0].0, None)?;
+        let (folder, pidls) = bind(paths)?;
         let children: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| ILFindLastID(p.0) as *const _).collect();
         let menu: IContextMenu = folder.GetUIObjectOf(owner_hwnd, &children, None)?;
 

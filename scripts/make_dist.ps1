@@ -1,6 +1,8 @@
 ﻿# 配布用 zip を dist\ に作る(GitHub の Releases に添付する)。
 # 使い方(プロジェクトのフォルダで): powershell -ExecutionPolicy Bypass -File scripts\make_dist.ps1
 # 中身: reExplorer.exe、README.md、LICENSE、THIRD-PARTY-LICENSES.txt
+# -WithOfficePeek を付けると、隣の re-office-peak\dist にある最新の zip から office-peek.exe とライセンス文も入れる。
+param([switch]$WithOfficePeek)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
 
@@ -35,6 +37,25 @@ New-Item -ItemType Directory -Force $stage | Out-Null
 py -3 -I scripts\third_party_licenses.py "$stage\THIRD-PARTY-LICENSES.txt"
 if ($LASTEXITCODE -ne 0) { throw "ライセンス文をまとめられませんでした" }
 Copy-Item target\release\reExplorer.exe, README.md, LICENSE $stage
+
+# 同じフォルダにあれば、reExplorer はそれを「Office Peek で開く」に使う。
+if ($WithOfficePeek) {
+    $peek = Get-ChildItem ..\re-office-peak\dist\office-peek-*-windows-x64.zip |
+        Sort-Object { [version]($_.Name -replace '^office-peek-([\d.]+)-.*$', '$1') } | Select-Object -Last 1
+    if (-not $peek) { throw "..\re-office-peak\dist に office-peek の zip がありません" }
+    $extracted = "dist\office-peek-extracted"
+    if (Test-Path $extracted) { Remove-Item -Recurse -Force $extracted }
+    Expand-Archive $peek.FullName $extracted
+    foreach ($file in @{ from = 'office-peek.exe'; to = 'office-peek.exe' },
+                      @{ from = 'LICENSE'; to = 'office-peek-LICENSE.txt' },
+                      @{ from = 'THIRD-PARTY-LICENSES.txt'; to = 'office-peek-THIRD-PARTY-LICENSES.txt' }) {
+        $found = Get-ChildItem $extracted -Recurse -File -Filter $file.from | Select-Object -First 1
+        if (-not $found) { throw "$($peek.Name) に $($file.from) がありません" }
+        Copy-Item $found.FullName "$stage\$($file.to)"
+    }
+    Remove-Item -Recurse -Force $extracted
+    "同梱: $($peek.Name)"
+}
 
 $zip = "dist\$name.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }

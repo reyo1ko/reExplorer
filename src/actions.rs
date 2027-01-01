@@ -19,7 +19,7 @@ actions!(
         SelectAllItems, OpenSelected, OpenInNewTab, Escape,
         // ファイル操作
         CopyFiles, CutFiles, PasteFiles, DeleteFiles, DeletePermanently, Rename, NewFolder,
-        NewFile, CopyPath, Properties, OpenTerminal, OpenInExplorer, AddFavorite, ContextMenu,
+        NewFile, Undo, CopyPath, Properties, OpenTerminal, OpenInExplorer, AddFavorite, ContextMenu,
         // パレット
         PaletteUp, PaletteDown,
     ]
@@ -89,6 +89,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("delete", DeleteFiles, list),
         KeyBinding::new("shift-delete", DeletePermanently, list),
         KeyBinding::new("f2", Rename, list),
+        KeyBinding::new("ctrl-z", Undo, list),
         KeyBinding::new("ctrl-shift-n", NewFolder, ws),
         KeyBinding::new("ctrl-alt-n", NewFile, ws),
         KeyBinding::new("ctrl-shift-c", CopyPath, list),
@@ -132,6 +133,7 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("cmd_toggle_details", ToggleDetails.boxed_clone()),
         ("cmd_select_all", SelectAllItems.boxed_clone()),
         ("cmd_open_new_tab", OpenInNewTab.boxed_clone()),
+        ("cmd_undo", Undo.boxed_clone()),
         ("cmd_copy", CopyFiles.boxed_clone()),
         ("cmd_cut", CutFiles.boxed_clone()),
         ("cmd_paste", PasteFiles.boxed_clone()),

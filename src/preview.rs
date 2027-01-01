@@ -3,7 +3,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use gpui::{AnyElement, Context, ObjectFit, Task, Window, div, img, prelude::*, px};
+use gpui::{AnyElement, Context, ImgResourceLoader, ObjectFit, Resource, Task, Window, div, img, prelude::*, px};
+use encoding_rs::{CoderResult, SHIFT_JIS, UTF_16BE};
 
 use crate::fs::{self, Entry};
 use crate::i18n::t;
@@ -42,6 +43,9 @@ fn decode_text(bytes: &[u8]) -> Option<String> {
         let u: Vec<u16> = bytes[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         return Some(String::from_utf16_lossy(&u));
     }
+    if bytes.starts_with(&[0xfe, 0xff]) {
+        return Some(UTF_16BE.decode_without_bom_handling(&bytes[2..]).0.into_owned());
+    }
     let b = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
     // NUL を含むものはバイナリとみなす。
     if b.iter().take(8192).any(|&c| c == 0) {
@@ -51,8 +55,16 @@ fn decode_text(bytes: &[u8]) -> Option<String> {
         Ok(s) => Some(s.to_string()),
         // 末尾で文字が切れた場合は有効な部分まで使う。
         Err(e) if e.error_len().is_none() => Some(String::from_utf8_lossy(&b[..e.valid_up_to()]).into_owned()),
-        Err(_) => None,
+        Err(_) => decode_shift_jis(b),
     }
+}
+
+/// Shift_JIS（CP932）として読む。1 文字でも合わなければ None。末尾で切れた文字は捨てる。
+fn decode_shift_jis(bytes: &[u8]) -> Option<String> {
+    let mut decoder = SHIFT_JIS.new_decoder_without_bom_handling();
+    let mut out = String::with_capacity(decoder.max_utf8_buffer_length(bytes.len())?);
+    let (result, _, replaced) = decoder.decode_to_string(bytes, &mut out, false);
+    (result == CoderResult::InputEmpty && !replaced).then_some(out)
 }
 
 fn load(entry: &Entry) -> PreviewContent {
@@ -107,7 +119,7 @@ impl Workspace {
         if same {
             return;
         }
-        self.close_office_preview(cx);
+        self.release_preview(cx);
         self.preview.entry = entry.clone();
         let Some(entry) = entry else {
             self.preview.content = PreviewContent::None;
@@ -134,6 +146,19 @@ impl Workspace {
                 }
             });
         }));
+    }
+
+    /// 表示中の資料と画像を手放す。画像は gpui が覚え続けるので、明示して消す。
+    pub fn release_preview(&mut self, cx: &mut Context<Self>) {
+        self.close_office_preview(cx);
+        if let PreviewContent::Image(path) = &self.preview.content {
+            let source = Resource::Path(path.as_path().into());
+            if let Some(Ok(image)) = cx.fetch_asset::<ImgResourceLoader>(&source) {
+                cx.drop_image(image, None);
+            }
+            cx.remove_asset::<ImgResourceLoader>(&source);
+            self.preview.content = PreviewContent::None;
+        }
     }
 
     pub fn render_preview(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -239,5 +264,11 @@ mod tests {
         // マルチバイト文字の途中で切れても先頭部分を返す
         let s = "あい".as_bytes();
         assert_eq!(decode_text(&s[..4]).as_deref(), Some("あ"));
+        assert_eq!(decode_text(&[0xfe, 0xff, 0x30, 0x42]).as_deref(), Some("あ"));
+        // Shift_JIS の「日本語」と、その途中で切れたもの
+        let sjis = b"\x93\xfa\x96\x7b\x8c\xea";
+        assert_eq!(decode_text(sjis).as_deref(), Some("日本語"));
+        assert_eq!(decode_text(&sjis[..5]).as_deref(), Some("日本"));
+        assert!(decode_text(b"\x89PNG\xff\xff\xfd").is_none());
     }
 }

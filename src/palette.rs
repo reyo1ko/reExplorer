@@ -112,11 +112,11 @@ impl Workspace {
         let query = self.palette_input.read(cx).text();
         let Some(p) = self.palette.as_mut() else { return };
         let q = query.trim_start_matches('>').trim().to_string();
-        // 入力がフルパスなら、そのフォルダを先頭の候補にする。
+        // 入力がフルパスなら先頭の候補にする。つながらない場所で止まらないよう、あるかどうかは選んだ後に調べる。
         if p.mode == PaletteMode::GoTo {
             p.items.retain(|i| !matches!(i, PaletteItem::Folder { detail, .. } if detail.is_empty()));
             let candidate = fs::expand_path(&q);
-            if q.contains(['\\', '/', ':', '%', '~']) && candidate.is_dir() {
+            if q.contains(['\\', '/', ':', '%', '~']) && candidate.is_absolute() {
                 p.items.insert(
                     0,
                     PaletteItem::Folder { label: format!("{}: {}", t("go_to"), candidate.display()), detail: String::new(), path: candidate },
@@ -192,7 +192,7 @@ impl Workspace {
                 // フォーカスを一覧に戻してから実行し、一覧向けのコマンドも届くようにする。
                 window.defer(cx, move |window, cx| window.dispatch_action(action, cx));
             }
-            PaletteItem::Folder { path, .. } => self.navigate(path, window, cx),
+            PaletteItem::Folder { path, .. } => self.go_to_path(path, window, cx),
         }
         cx.notify();
     }
