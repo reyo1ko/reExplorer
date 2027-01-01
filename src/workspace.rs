@@ -4,8 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use futures::future::{Either, select};
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, ScrollHandle, Subscription, Task, Window,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, Pixels, ScrollHandle, Subscription, Task, Window,
 };
 
 use crate::actions::*;
@@ -17,7 +18,7 @@ use crate::preview::PreviewState;
 use crate::settings::{Session, SessionGroup, Settings};
 use crate::shell::{self, FileOp};
 use crate::sidebar::{SearchState, TreeState};
-use crate::tab::Tab;
+use crate::tab::{Chain, Tab};
 use crate::text_input::{InputEvent, TextInput};
 
 /// 画面を分割できる数。
@@ -31,7 +32,7 @@ pub enum SidebarView {
 }
 
 pub struct Group {
-    pub tabs: Vec<Tab>,
+    pub tabs: Vec<Chain>,
     pub active: usize,
     pub weight: f32,
     pub focus: FocusHandle,
@@ -41,7 +42,7 @@ pub struct Group {
 }
 
 impl Group {
-    fn new(tabs: Vec<Tab>, weight: f32, cx: &App) -> Self {
+    fn new(tabs: Vec<Chain>, weight: f32, cx: &App) -> Self {
         let (focus, tab_scroll) = (cx.focus_handle(), ScrollHandle::new());
         Self { tabs, active: 0, weight, focus, tab_scroll, shown_tab: Default::default() }
     }
@@ -49,18 +50,29 @@ impl Group {
     /// 選択中のタブが隠れていたら、見える位置までタブ列をスクロールする。
     /// 選択やタブの数、幅が変わったときだけ動かし、手でスクロールした位置は保つ。
     pub fn reveal_active_tab(&mut self, width: f32) {
-        let now = (self.tab().id, self.tab().title(), self.tabs.len(), width.round() as i32);
+        let now = (self.chain().id, self.tab().title(), self.tabs.len(), width.round() as i32);
         if self.shown_tab != now {
             self.shown_tab = now;
             self.tab_scroll.scroll_to_item(self.active);
         }
     }
 
-    pub fn tab(&self) -> &Tab {
+    /// 表示中のタブ（列の連なり）。
+    pub fn chain(&self) -> &Chain {
         &self.tabs[self.active]
     }
-    pub fn tab_mut(&mut self) -> &mut Tab {
+    pub fn chain_mut(&mut self) -> &mut Chain {
         &mut self.tabs[self.active]
+    }
+    /// 表示中のタブの、操作中の列。
+    pub fn tab(&self) -> &Tab {
+        self.chain().tab()
+    }
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        self.chain_mut().tab_mut()
+    }
+    fn view_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().flat_map(|c| &mut c.views).find(|v| v.id == id)
     }
 }
 
@@ -76,6 +88,18 @@ pub enum ResizeKind {
     Preview,
     /// グループ i と i+1 の境界
     Group(usize),
+    /// 列 i の右端
+    /// 連なりの列の右端。`width` は、つかんだときの名前の部分の幅。
+    /// `step` は、幅を 1 変えたときに境界が動く量（右端に寄せて表示しているときは負）。
+    Column { width: f32, step: f32 },
+}
+
+pub struct RowClick {
+    pub group: usize,
+    pub tab_id: u64,
+    pub entry: Entry,
+    /// 押したときの横スクロール位置。
+    pub offset: Pixels,
 }
 
 pub struct Resize {
@@ -110,8 +134,9 @@ pub struct Workspace {
     pub recent: Vec<PathBuf>,
     pub preview: PreviewState,
     pub resize: Option<Resize>,
+    /// 直前に 1 回だけ押した行。ダブルクリックの途中で列がずれても、この行を開く。
+    pub last_click: Option<RowClick>,
     typeahead: (String, Instant),
-    next_tab_id: u64,
     load_tasks: HashMap<u64, Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -160,8 +185,8 @@ impl Workspace {
             recent: Vec::new(),
             preview: PreviewState::default(),
             resize: None,
+            last_click: None,
             typeahead: (String::new(), Instant::now()),
-            next_tab_id: 1,
             load_tasks: HashMap::new(),
             groups: Vec::new(),
             active_group: 0,
@@ -174,47 +199,48 @@ impl Workspace {
         ws.recent = session.recent.clone();
         ws.vertical_split = session.vertical_split;
         for g in session.groups.iter().take(4) {
-            let tabs: Vec<PathBuf> =
-                g.tabs.iter().filter(|p| p.as_os_str().is_empty() || p.is_dir()).cloned().collect();
+            let exists = |p: &PathBuf| p.as_os_str().is_empty() || p.is_dir();
+            let tabs: Vec<Chain> = g
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, root)| exists(root))
+                .map(|(i, root)| {
+                    let deep = g.columns.get(i).filter(|p| exists(p)).unwrap_or(root);
+                    Chain::restore(root.clone(), deep.clone())
+                })
+                .collect();
             if tabs.is_empty() {
                 continue;
             }
-            let mut group = Group::new(Vec::new(), g.weight.max(0.1), cx);
-            for p in tabs {
-                let id = ws.alloc_id();
-                group.tabs.push(Tab::new(id, p));
-            }
+            let mut group = Group::new(tabs, g.weight.max(0.1), cx);
             group.active = g.active.min(group.tabs.len() - 1);
             ws.groups.push(group);
         }
         if ws.groups.is_empty() {
             let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
-            let id = ws.alloc_id();
-            ws.groups.push(Group::new(vec![Tab::new(id, home)], 1.0, cx));
+            ws.groups.push(Group::new(vec![Chain::new(home)], 1.0, cx));
         }
         ws.active_group = session.active_group.min(ws.groups.len() - 1);
         for gi in 0..ws.groups.len() {
-            ws.load_tab(gi, None, cx);
+            ws.load_chain(gi, cx);
         }
         ws.tree.load_drives(cx);
         ws.focus_list(window, cx);
         ws
     }
 
-    fn alloc_id(&mut self) -> u64 {
-        self.next_tab_id += 1;
-        self.next_tab_id
-    }
-
     pub fn group(&self) -> &Group {
         &self.groups[self.active_group]
+    }
+    fn group_mut(&mut self) -> &mut Group {
+        &mut self.groups[self.active_group]
     }
     pub fn tab(&self) -> &Tab {
         self.group().tab()
     }
     pub fn tab_mut(&mut self) -> &mut Tab {
-        let g = self.active_group;
-        self.groups[g].tab_mut()
+        self.group_mut().tab_mut()
     }
 
     pub fn focus_list(&self, window: &mut Window, cx: &mut App) {
@@ -228,30 +254,52 @@ impl Workspace {
     // ------------------------------------------------------------------
     // 読み込み
 
-    /// グループ `gi` のアクティブなタブ（または `tab_id` のタブ）を読み込む。
+    /// グループ `gi` の表示中のタブの、すべての列を読み込む。
+    pub fn load_chain(&mut self, gi: usize, cx: &mut Context<Self>) {
+        let Some(group) = self.groups.get(gi) else { return };
+        let ids: Vec<u64> = group.chain().views.iter().map(|v| v.id).collect();
+        for id in ids {
+            self.load_tab(gi, Some(id), cx);
+        }
+    }
+
+    fn touch_recent(&mut self, path: &Path) {
+        if !path.as_os_str().is_empty() {
+            self.recent.retain(|p| p != path);
+            self.recent.insert(0, path.to_path_buf());
+            self.recent.truncate(50);
+        }
+    }
+
+    /// グループ `gi` の操作中の列（または `tab_id` の列）を読み込む。
     pub fn load_tab(&mut self, gi: usize, tab_id: Option<u64>, cx: &mut Context<Self>) {
         let Some(group) = self.groups.get_mut(gi) else { return };
-        let tab = match tab_id {
-            Some(id) => match group.tabs.iter_mut().find(|t| t.id == id) {
-                Some(t) => t,
-                None => return,
-            },
-            None => group.tab_mut(),
-        };
+        let active = group.tab().id;
+        let id = tab_id.unwrap_or(active);
+        let Some(tab) = group.view_mut(id) else { return };
         tab.loading = true;
+        tab.slow = false;
         tab.load_gen += 1;
         let generation = tab.load_gen;
-        let id = tab.id;
         let path = tab.path.clone();
-        if !path.as_os_str().is_empty() {
-            self.recent.retain(|p| p != &path);
-            self.recent.insert(0, path.clone());
-            self.recent.truncate(50);
+        if id == active {
+            self.touch_recent(&path);
         }
         let bg = cx.background_executor().clone();
         let task = cx.spawn(async move |this, cx| {
-            let p = path.clone();
-            let result = bg.spawn(async move { fs::read_dir(&p).map_err(|e| e.to_string()) }).await;
+            let read = bg.spawn(async move { fs::read_dir(&path).map_err(|e| e.to_string()) });
+            let result = match select(read, bg.timer(Duration::from_millis(200))).await {
+                Either::Left((result, _)) => result,
+                Either::Right((_, read)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(tab) = this.groups.iter_mut().find_map(|g| g.view_mut(id)) {
+                            tab.slow = true;
+                            cx.notify();
+                        }
+                    });
+                    read.await
+                }
+            };
             let _ = this.update(cx, |this, cx| this.finish_load(id, generation, result, cx));
         });
         self.load_tasks.insert(id, task);
@@ -261,37 +309,61 @@ impl Workspace {
     fn finish_load(&mut self, id: u64, generation: u64, result: Result<Vec<Entry>, String>, cx: &mut Context<Self>) {
         self.load_tasks.remove(&id);
         let show_hidden = self.settings.show_hidden;
-        let mut start_rename = None;
-        for (gi, group) in self.groups.iter_mut().enumerate() {
-            if let Some(tab) = group.tabs.iter_mut().find(|t| t.id == id) {
-                if tab.load_gen != generation {
-                    return;
-                }
-                match result {
-                    Ok(entries) => tab.set_entries(entries, show_hidden),
-                    Err(ref e) => {
-                        tab.loading = false;
-                        tab.loaded_once = true;
-                        tab.entries.clear();
-                        tab.visible.clear();
-                        tab.selected.clear();
-                        tab.error = Some(e.clone());
-                    }
-                }
-                if tab.pending_rename {
-                    tab.pending_rename = false;
-                    if let Some(e) = tab.cursor_entry() {
-                        start_rename = Some((gi, id, e.path.clone()));
-                    }
-                }
-                break;
+        let Some((gi, ti, k)) = self.groups.iter().enumerate().find_map(|(gi, g)| {
+            g.tabs.iter().enumerate().find_map(|(ti, c)| c.views.iter().position(|v| v.id == id).map(|k| (gi, ti, k)))
+        }) else {
+            return;
+        };
+        let tab = &mut self.groups[gi].tabs[ti].views[k];
+        if tab.load_gen != generation {
+            return;
+        }
+        let ok = result.is_ok();
+        match result {
+            Ok(entries) => tab.set_entries(entries, show_hidden),
+            Err(e) => {
+                tab.loading = false;
+                tab.loaded_once = true;
+                tab.entries.clear();
+                tab.visible.clear();
+                tab.selected.clear();
+                tab.error = Some(e);
             }
         }
-        if let Some((gi, id, path)) = start_rename {
+        if std::mem::take(&mut tab.select_first) && tab.selected.is_empty() {
+            tab.move_cursor_to(0, false);
+        }
+        let start_rename = std::mem::take(&mut tab.pending_rename).then(|| tab.cursor_entry().map(|e| e.path.clone())).flatten();
+        if ok {
+            self.sync_child(gi, ti, k, cx);
+        }
+        if let Some(path) = start_rename {
             self.begin_rename(gi, id, path, cx);
         }
         self.update_preview(cx);
         cx.notify();
+    }
+
+    /// 列 `k` の選択に合わせて右の列を開くか閉じ、新しい列を読み込む。
+    fn sync_child(&mut self, gi: usize, ti: usize, k: usize, cx: &mut Context<Self>) {
+        let chain = &mut self.groups[gi].tabs[ti];
+        let before = chain.views.len();
+        let opened = chain.sync_child(k);
+        let child = opened.then(|| chain.views[k + 1].id);
+        if opened || chain.views.len() != before {
+            self.forget_closed_views();
+        }
+        if let Some(id) = child {
+            self.load_tab(gi, Some(id), cx);
+        }
+    }
+
+    /// 閉じた列の読み込みと名前変更をやめる。
+    fn forget_closed_views(&mut self) {
+        let alive: HashSet<u64> =
+            self.groups.iter().flat_map(|g| &g.tabs).flat_map(|c| &c.views).map(|v| v.id).collect();
+        self.load_tasks.retain(|id, _| alive.contains(id));
+        self.rename.take_if(|r| !alive.contains(&r.tab_id));
     }
 
     /// 表示中のすべてのタブを再読み込みする（ウィンドウがアクティブになった時など）。
@@ -300,7 +372,7 @@ impl Workspace {
             return;
         }
         for gi in 0..self.groups.len() {
-            self.load_tab(gi, None, cx);
+            self.load_chain(gi, cx);
         }
     }
 
@@ -308,7 +380,7 @@ impl Workspace {
     pub fn refresh_paths(&mut self, dirs: &[PathBuf], cx: &mut Context<Self>) {
         let mut targets = Vec::new();
         for (gi, g) in self.groups.iter().enumerate() {
-            for t in &g.tabs {
+            for t in g.tabs.iter().flat_map(|c| &c.views) {
                 if dirs.iter().any(|d| d == &t.path) {
                     targets.push((gi, t.id));
                 }
@@ -325,77 +397,115 @@ impl Workspace {
 
     pub fn navigate(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let g = self.active_group;
-        let tab = self.groups[g].tab_mut();
-        tab.preview = false;
-        tab.navigate(path);
+        let chain = self.groups[g].chain_mut();
+        chain.preview = false;
+        chain.navigate(path);
+        self.enter_chain(window, cx);
+    }
+
+    /// タブの列を並べ替えた後の共通処理：読み込みとフォーカス。
+    fn enter_chain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.address_editing = false;
-        self.load_tab(g, None, cx);
+        self.forget_closed_views();
+        self.load_chain(self.active_group, cx);
+        self.sync_filter_input(cx);
+        self.update_preview(cx);
         self.focus_list(window, cx);
+        cx.notify();
+    }
+
+    /// グループ `gi` の列 `k` を操作の対象にする。
+    pub fn activate_view(&mut self, gi: usize, k: usize, cx: &mut Context<Self>) {
+        self.active_group = gi;
+        let chain = self.groups[gi].chain_mut();
+        let k = k.min(chain.views.len() - 1);
+        if chain.active != k {
+            chain.active = k;
+            let path = chain.tab().path.clone();
+            self.touch_recent(&path);
+            self.sync_filter_input(cx);
+        }
+        cx.notify();
+    }
+
+    /// 絞り込みの入力欄は全体で 1 つなので、操作中の列の内容に合わせる。
+    fn sync_filter_input(&mut self, cx: &mut Context<Self>) {
+        let text = self.tab().filter.clone();
+        self.filter_input.update(cx, |input, cx| {
+            if input.text() != text {
+                input.set_text(text, None, cx);
+            }
+        });
+    }
+
+    /// 右隣の列へ移る。`select_first` なら、何も選んでいないときに先頭を選ぶ。
+    fn enter_child(&mut self, select_first: bool, cx: &mut Context<Self>) {
+        let gi = self.active_group;
+        let chain = self.groups[gi].chain_mut();
+        let k = chain.active + 1;
+        let Some(child) = chain.views.get_mut(k) else { return };
+        if select_first && child.selected.is_empty() {
+            if child.loaded_once {
+                child.move_cursor_to(0, false);
+            } else {
+                child.select_first = true;
+            }
+        }
+        chain.preview = false;
+        self.activate_view(gi, k, cx);
+        self.after_selection(cx);
     }
 
     /// ツリーなどからのシングルクリック：プレビュータブで開く。
     pub fn open_in_preview_tab(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let g = self.active_group;
         let group = &mut self.groups[g];
-        if group.tab().path == path {
-            self.focus_list(window, cx);
-            return;
-        }
-        if let Some(ix) = group.tabs.iter().position(|t| t.path == path) {
+        // 表示中のタブ、ほかのタブの順に、すでに開いている列を探す。
+        let order = std::iter::once(group.active).chain(0..group.tabs.len());
+        let found = order.into_iter().find_map(|ix| group.tabs[ix].position(&path).map(|k| (ix, k)));
+        if let Some((ix, k)) = found {
             group.active = ix;
-            self.load_tab(g, None, cx);
-        } else if let Some(ix) = group.tabs.iter().position(|t| t.preview) {
-            let id = self.alloc_id();
-            let group = &mut self.groups[g];
-            let mut tab = Tab::new(id, path);
-            tab.preview = true;
-            group.tabs[ix] = tab;
-            group.active = ix;
-            self.load_tab(g, None, cx);
+            group.tabs[ix].active = k;
         } else {
-            let id = self.alloc_id();
-            let group = &mut self.groups[g];
-            let mut tab = Tab::new(id, path);
-            tab.preview = true;
-            let at = group.active + 1;
-            group.tabs.insert(at, tab);
-            group.active = at;
-            self.load_tab(g, None, cx);
+            let mut chain = Chain::new(path);
+            chain.preview = true;
+            if let Some(ix) = group.tabs.iter().position(|t| t.preview) {
+                group.tabs[ix] = chain;
+                group.active = ix;
+            } else {
+                group.active += 1;
+                group.tabs.insert(group.active, chain);
+            }
         }
-        self.address_editing = false;
-        self.update_preview(cx);
-        self.focus_list(window, cx);
-        cx.notify();
+        self.enter_chain(window, cx);
     }
 
     pub fn open_in_new_tab(&mut self, path: PathBuf, activate: bool, window: &mut Window, cx: &mut Context<Self>) {
         let g = self.active_group;
-        let id = self.alloc_id();
         let group = &mut self.groups[g];
         let at = group.active + 1;
-        group.tabs.insert(at, Tab::new(id, path));
+        let chain = Chain::new(path);
+        let id = chain.tab().id;
+        group.tabs.insert(at, chain);
         if activate {
             group.active = at;
         }
         self.load_tab(g, Some(id), cx);
         self.address_editing = false;
+        self.sync_filter_input(cx);
         self.focus_list(window, cx);
     }
 
     pub fn activate_tab(&mut self, gi: usize, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active_group = gi;
         self.groups[gi].active = ix;
-        self.address_editing = false;
-        self.load_tab(gi, None, cx);
-        self.update_preview(cx);
-        self.focus_list(window, cx);
+        self.enter_chain(window, cx);
     }
 
     pub fn close_tab_at(&mut self, gi: usize, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let group = &mut self.groups[gi];
-        let tab = group.tabs.remove(ix);
-        self.load_tasks.remove(&tab.id);
-        self.closed_tabs.push(tab.path);
+        let chain = group.tabs.remove(ix);
+        self.closed_tabs.push(chain.tab().path.clone());
         if group.tabs.is_empty() {
             if self.groups.len() > 1 {
                 self.groups.remove(gi);
@@ -404,18 +514,19 @@ impl Workspace {
                 }
             } else {
                 let home = dirs::home_dir().unwrap_or_default();
-                let id = self.alloc_id();
-                self.groups[gi].tabs.push(Tab::new(id, home));
+                self.groups[gi].tabs.push(Chain::new(home));
                 self.groups[gi].active = 0;
-                self.load_tab(gi, None, cx);
+                self.load_chain(gi, cx);
             }
         } else {
             if group.active >= ix && group.active > 0 {
                 group.active -= 1;
             }
             group.active = group.active.min(group.tabs.len() - 1);
-            self.load_tab(gi, None, cx);
+            self.load_chain(gi, cx);
         }
+        self.forget_closed_views();
+        self.sync_filter_input(cx);
         self.update_preview(cx);
         self.focus_list(window, cx);
         cx.notify();
@@ -434,15 +545,15 @@ impl Workspace {
         if self.groups.len() == 1 {
             self.vertical_split = vertical;
         }
-        let id = self.alloc_id();
         let at = self.active_group + 1;
-        let group = Group::new(vec![Tab::new(id, path)], 1.0, cx);
+        let group = Group::new(vec![Chain::new(path)], 1.0, cx);
         self.groups.insert(at, group);
         for g in &mut self.groups {
             g.weight = 1.0;
         }
         self.active_group = at;
-        self.load_tab(at, None, cx);
+        self.load_chain(at, cx);
+        self.sync_filter_input(cx);
         self.focus_list(window, cx);
     }
 
@@ -450,15 +561,20 @@ impl Workspace {
         if gi < self.groups.len() {
             self.active_group = gi;
             self.address_editing = false;
+            self.sync_filter_input(cx);
             self.update_preview(cx);
             self.focus_list(window, cx);
             cx.notify();
         }
     }
 
-    pub fn open_entry(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+    /// 選択中の 1 件を開く。フォルダなら、右に開いている中身の列へ移る。
+    pub fn open_entry(&mut self, entry: &Entry, select_first: bool, window: &mut Window, cx: &mut Context<Self>) {
         if entry.is_dir {
-            self.navigate(entry.path.clone(), window, cx);
+            self.after_selection(cx);
+            self.group_mut().chain_mut().remember();
+            self.enter_child(select_first, cx);
+            self.focus_list(window, cx);
         } else if let Err(e) = shell::open(&entry.path) {
             self.show_toast(format!("{}: {e}", t("op_failed")), true, cx);
         }
@@ -512,9 +628,7 @@ impl Workspace {
         }
         match std::fs::rename(&state.path, &target) {
             Ok(()) => {
-                if let Some(tab) =
-                    self.groups.get_mut(state.group).and_then(|g| g.tabs.iter_mut().find(|t| t.id == state.tab_id))
-                {
+                if let Some(tab) = self.groups.get_mut(state.group).and_then(|g| g.view_mut(state.tab_id)) {
                     tab.pending_select = Some(target);
                 }
                 self.refresh_paths(&[dir], cx);
@@ -587,7 +701,7 @@ impl Workspace {
                 if tab.cursor.is_none() && !tab.visible.is_empty() {
                     tab.select_only(0);
                 }
-                cx.notify();
+                self.after_selection(cx);
             }
             InputEvent::Confirm => {
                 self.focus_list(window, cx);
@@ -607,7 +721,7 @@ impl Workspace {
             tab.refilter(show_hidden);
         }
         self.focus_list(window, cx);
-        cx.notify();
+        self.after_selection(cx);
     }
 
     // ------------------------------------------------------------------
@@ -724,7 +838,8 @@ impl Workspace {
                 .groups
                 .iter()
                 .map(|g| SessionGroup {
-                    tabs: g.tabs.iter().map(|t| t.path.clone()).collect(),
+                    tabs: g.tabs.iter().map(|c| c.root().into()).collect(),
+                    columns: g.tabs.iter().map(|c| c.deepest().into()).collect(),
                     active: g.active,
                     weight: g.weight,
                 })
@@ -751,21 +866,21 @@ impl Workspace {
         self.typeahead.0.push_str(ch);
         let prefix = self.typeahead.0.clone();
         if self.tab_mut().jump_to_prefix(&prefix) {
-            self.update_preview(cx);
-            cx.notify();
+            self.after_selection(cx);
         }
     }
 
+    /// 並べ替える。連なっている列はすべて同じ並びにする。
     pub fn set_sort(&mut self, gi: usize, key: SortKey, cx: &mut Context<Self>) {
         let show_hidden = self.settings.show_hidden;
-        let tab = self.groups[gi].tab_mut();
-        if tab.sort == key {
-            tab.ascending = !tab.ascending;
-        } else {
+        let chain = self.groups[gi].chain_mut();
+        let current = chain.tab();
+        let ascending = if current.sort == key { !current.ascending } else { key == SortKey::Name };
+        for tab in &mut chain.views {
             tab.sort = key;
-            tab.ascending = key == SortKey::Name;
+            tab.ascending = ascending;
+            tab.resort(show_hidden);
         }
-        tab.resort(show_hidden);
         cx.notify();
     }
 
@@ -889,25 +1004,38 @@ impl Workspace {
         self.focus_group(3, w, cx);
     }
     pub fn go_back(&mut self, _: &GoBack, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tab_mut().go_back() {
-            let g = self.active_group;
-            self.load_tab(g, None, cx);
-            self.focus_list(window, cx);
+        if self.group_mut().chain_mut().go_back() {
+            self.enter_chain(window, cx);
         }
     }
     pub fn go_forward(&mut self, _: &GoForward, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tab_mut().go_forward() {
-            let g = self.active_group;
-            self.load_tab(g, None, cx);
-            self.focus_list(window, cx);
+        if self.group_mut().chain_mut().go_forward() {
+            self.enter_chain(window, cx);
         }
     }
     pub fn go_up(&mut self, _: &GoUp, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.tab().path.clone();
-        if let Some(parent) = self.tab().parent() {
-            self.navigate(parent, window, cx);
-            self.tab_mut().pending_select = Some(current);
+        let chain = self.group_mut().chain_mut();
+        if chain.go_up() {
+            chain.preview = false;
+            self.enter_chain(window, cx);
         }
+    }
+    pub fn column_left(&mut self, _: &ColumnLeft, _: &mut Window, cx: &mut Context<Self>) {
+        let k = self.group().chain().active;
+        if self.menu.is_none() && k > 0 {
+            self.activate_view(self.active_group, k - 1, cx);
+            self.update_preview(cx);
+        }
+    }
+    pub fn column_right(&mut self, _: &ColumnRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_none() {
+            self.enter_child(true, cx);
+        }
+    }
+    pub fn toggle_details(&mut self, _: &ToggleDetails, _: &mut Window, cx: &mut Context<Self>) {
+        self.settings.show_details = !self.settings.show_details;
+        self.settings.save();
+        cx.notify();
     }
     pub fn edit_path(&mut self, _: &EditPath, window: &mut Window, cx: &mut Context<Self>) {
         self.begin_address_edit(window, cx);
@@ -921,8 +1049,7 @@ impl Workspace {
         cx.notify();
     }
     pub fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
-        let g = self.active_group;
-        self.load_tab(g, None, cx);
+        self.load_chain(self.active_group, cx);
         let p = self.tab().path.clone();
         self.tree.invalidate(&[p]);
         self.tree.load_drives(cx);
@@ -939,9 +1066,17 @@ impl Workspace {
         self.settings.show_hidden = !self.settings.show_hidden;
         self.settings.save();
         let show = self.settings.show_hidden;
-        for g in &mut self.groups {
-            for tab in &mut g.tabs {
-                tab.refilter(show);
+        for tab in self.groups.iter_mut().flat_map(|g| &mut g.tabs).flat_map(|c| &mut c.views) {
+            tab.refilter(show);
+        }
+        // 隠れたフォルダが選ばれていた列は、右の列を閉じる。
+        for gi in 0..self.groups.len() {
+            for ti in 0..self.groups[gi].tabs.len() {
+                let mut k = 0;
+                while k < self.groups[gi].tabs[ti].views.len() {
+                    self.sync_child(gi, ti, k, cx);
+                    k += 1;
+                }
             }
         }
         self.tree.children.clear();
@@ -996,14 +1131,19 @@ impl Workspace {
         self.tab_mut().move_cursor(delta, extend);
         self.after_selection(cx);
     }
+    /// 操作中の列の選択が変わった後の処理：右の列とプレビューを合わせる。
     pub fn after_selection(&mut self, cx: &mut Context<Self>) {
+        let gi = self.active_group;
+        let ti = self.groups[gi].active;
+        let k = self.groups[gi].chain().active;
+        self.sync_child(gi, ti, k, cx);
         self.update_preview(cx);
         cx.notify();
     }
     pub fn select_all_items(&mut self, _: &SelectAllItems, _: &mut Window, cx: &mut Context<Self>) {
         let tab = self.tab_mut();
         tab.selected = (0..tab.visible.len()).collect();
-        cx.notify();
+        self.after_selection(cx);
     }
     pub fn open_selected(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
         if self.run_highlighted_menu_item(window, cx) {
@@ -1011,7 +1151,7 @@ impl Workspace {
         }
         let entries: Vec<Entry> = self.tab().selected_entries().into_iter().cloned().collect();
         if let [single] = entries.as_slice() {
-            self.open_entry(single, window, cx);
+            self.open_entry(single, true, window, cx);
         } else {
             for e in entries.iter().filter(|e| !e.is_dir) {
                 let _ = shell::open(&e.path);
@@ -1035,6 +1175,7 @@ impl Workspace {
             self.close_filter(window, cx);
         } else {
             self.tab_mut().selected.clear();
+            self.after_selection(cx);
         }
         cx.notify();
     }

@@ -10,10 +10,11 @@ use gpui::{
 use crate::fs::{self, SortKey};
 use crate::i18n::t;
 use crate::icons;
+use crate::tab::{MIN_COLUMN_W, column_width, drag_step};
 use crate::text_input::TextInput;
 use crate::theme::theme;
 use crate::menu::MenuItem;
-use crate::workspace::{MAX_GROUPS, Resize, ResizeKind, SidebarView, Workspace};
+use crate::workspace::{MAX_GROUPS, Resize, ResizeKind, RowClick, SidebarView, Workspace};
 
 pub const ROW_H: f32 = 22.0;
 const ACTIVITY_W: f32 = 48.0;
@@ -63,7 +64,7 @@ pub fn input_box(input: Entity<TextInput>, large: bool) -> AnyElement {
         .into_any_element()
 }
 
-pub fn resize_handle(id: &'static str, kind: ResizeKind, horizontal: bool, cx: &mut Context<Workspace>) -> AnyElement {
+pub fn resize_handle(id: impl Into<gpui::ElementId>, kind: ResizeKind, horizontal: bool, cx: &mut Context<Workspace>) -> AnyElement {
     div()
         .id(id)
         .when(horizontal, |d| d.w(px(4.)).h_full().cursor(CursorStyle::ResizeLeftRight))
@@ -74,6 +75,14 @@ pub fn resize_handle(id: &'static str, kind: ResizeKind, horizontal: bool, cx: &
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
+                if matches!(kind, ResizeKind::Column { .. }) && ev.click_count >= 2 {
+                    // 列の境界のダブルクリック：3 階層分が並ぶ幅に戻す。
+                    this.resize = None;
+                    this.settings.column_width = 0.;
+                    this.settings.save();
+                    cx.notify();
+                    return;
+                }
                 this.begin_resize(kind, ev.position, horizontal);
             }),
         )
@@ -94,30 +103,10 @@ pub fn icon_button(id: impl Into<SharedString>, name: &str, enabled: bool) -> gp
         .child(icon(name, 16., if enabled { th.fg } else { th.fg_muted.opacity(0.5) }))
 }
 
-/// 名前以外の列のうち、表示するもの。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Columns {
-    modified: bool,
-    kind: bool,
-    size: bool,
-}
-
-impl Columns {
-    /// 一覧の幅に入る列を選ぶ。名前に `MIN_NAME_W` を残せないときは、種類、更新日時、サイズの順に隠す。
-    fn for_width(width: f32) -> Self {
-        let rest = width - MIN_NAME_W;
-        Self {
-            size: rest >= COL_SIZE_W,
-            modified: rest >= COL_SIZE_W + COL_MODIFIED_W,
-            kind: rest >= COL_SIZE_W + COL_MODIFIED_W + COL_KIND_W,
-        }
-    }
-}
-
-const MIN_NAME_W: f32 = 180.;
 const COL_MODIFIED_W: f32 = 140.;
 const COL_KIND_W: f32 = 130.;
 const COL_SIZE_W: f32 = 90.;
+const DETAILS_W: f32 = COL_MODIFIED_W + COL_KIND_W + COL_SIZE_W;
 
 impl Workspace {
     /// サイドバーとプレビューを除いた、一覧全体の幅。
@@ -149,6 +138,7 @@ impl Workspace {
             ResizeKind::Sidebar => (self.settings.sidebar_width, 0.),
             ResizeKind::Preview => (self.settings.preview_width, 0.),
             ResizeKind::Group(i) => (self.groups[i].weight, self.groups[i + 1].weight),
+            ResizeKind::Column { width, .. } => (width, 0.),
         };
         self.resize = Some(Resize { kind, start, start_a: a, start_b: b });
     }
@@ -168,6 +158,11 @@ impl Workspace {
             ResizeKind::Preview => {
                 let d = f32::from(ev.position.x) - r.start;
                 self.settings.preview_width = (r.start_a - d).clamp(200., 900.);
+            }
+            ResizeKind::Column { step, .. } => {
+                // すべての列が同じ幅なので、つかんだ境界がマウスに付いてくるように割る。
+                let d = (f32::from(ev.position.x) - r.start) / step;
+                self.settings.column_width = (r.start_a + d).clamp(MIN_COLUMN_W, 1200.);
             }
             ResizeKind::Group(i) => {
                 let (pos, total_px) = if self.vertical_split {
@@ -197,7 +192,7 @@ impl Workspace {
     // タブの右クリックメニュー（部品は menu.rs）
 
     fn tab_menu(&mut self, gi: usize, ix: usize, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let path = self.groups[gi].tabs[ix].path.clone();
+        let path = self.groups[gi].tabs[ix].tab().path.clone();
         let p_copy = path.clone();
         let p_fav = path.clone();
         let items = vec![
@@ -205,7 +200,7 @@ impl Workspace {
             MenuItem::new(t("menu_close_others"), move |this, w, cx| {
                     let keep = this.groups[gi].tabs.remove(ix);
                     for tab in this.groups[gi].tabs.drain(..) {
-                        this.closed_tabs.push(tab.path);
+                        this.closed_tabs.push(tab.tab().path.clone());
                     }
                     this.groups[gi].tabs.push(keep);
                     this.activate_tab(gi, 0, w, cx);
@@ -213,7 +208,7 @@ impl Workspace {
             MenuItem::new(t("menu_close_right"), move |this, w, cx| {
                     let removed: Vec<_> = this.groups[gi].tabs.drain(ix + 1..).collect();
                     for tab in removed {
-                        this.closed_tabs.push(tab.path);
+                        this.closed_tabs.push(tab.tab().path.clone());
                     }
                     let active = this.groups[gi].active.min(ix);
                     this.activate_tab(gi, active, w, cx);
@@ -295,6 +290,8 @@ impl Workspace {
                             MenuItem::new(t("menu_show_hidden"), |this, w, cx| this.toggle_hidden(&crate::actions::ToggleHidden, w, cx))
                                 .hint(keys(&crate::actions::ToggleHidden))
                                 .switch(this.settings.show_hidden),
+                            MenuItem::new(t("menu_show_details"), |this, w, cx| this.toggle_details(&crate::actions::ToggleDetails, w, cx))
+                                .switch(this.settings.show_details),
                             MenuItem::new(t("menu_preview_panel"), |this, w, cx| this.toggle_preview(&crate::actions::TogglePreview, w, cx))
                                 .hint(keys(&crate::actions::TogglePreview))
                                 .switch(this.settings.preview_visible),
@@ -367,7 +364,6 @@ impl Workspace {
 
     fn render_group(&mut self, gi: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let th = theme();
-        let is_active_group = gi == self.active_group;
         let focus = self.groups[gi].focus.clone();
         div()
             .flex()
@@ -376,17 +372,7 @@ impl Workspace {
             .bg(th.bg)
             .child(self.render_tab_bar(gi, window, cx))
             .child(self.render_nav_bar(gi, window, cx))
-            .when(is_active_group && self.groups[gi].tab().filter_open, |d| {
-                d.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .border_b_1()
-                        .border_color(th.border)
-                        .child(input_box(self.filter_input.clone(), false)),
-                )
-            })
-            .child(self.render_list(gi, focus, window, cx))
+            .child(self.render_columns(gi, focus, window, cx))
             .into_any_element()
     }
 
@@ -400,13 +386,14 @@ impl Workspace {
             .tabs
             .iter()
             .enumerate()
-            .map(|(ix, tab)| {
+            .map(|(ix, chain)| {
+                let tab = chain.tab();
                 let active = ix == group.active;
                 let title = tab.title();
                 let tip = if tab.path.as_os_str().is_empty() { title.clone() } else { tab.path.to_string_lossy().into_owned() };
                 let (ic, color) = if tab.path.as_os_str().is_empty() { ("pc", th.fg_muted) } else { ("folder", th.folder) };
                 div()
-                    .id(SharedString::from(format!("tab-{gi}-{}", tab.id)))
+                    .id(SharedString::from(format!("tab-{gi}-{}", chain.id)))
                     .group("tab")
                     .h_full()
                     .flex()
@@ -441,10 +428,10 @@ impl Workspace {
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.tab_menu(gi, ix, ev.position, cx)),
                     )
                     .child(icon(ic, 16., color))
-                    .child(div().truncate().when(tab.preview, |d| d.italic()).child(title))
+                    .child(div().truncate().when(chain.preview, |d| d.italic()).child(title))
                     .child(
                         div()
-                            .id(SharedString::from(format!("tab-close-{gi}-{}", tab.id)))
+                            .id(SharedString::from(format!("tab-close-{gi}-{}", chain.id)))
                             .size(px(20.))
                             .flex()
                             .flex_none()
@@ -483,10 +470,11 @@ impl Workspace {
 
     fn render_nav_bar(&mut self, gi: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let th = theme();
-        let tab = self.groups[gi].tab();
-        let can_back = !tab.back.is_empty();
-        let can_fwd = !tab.forward.is_empty();
-        let can_up = tab.parent().is_some();
+        let chain = self.groups[gi].chain();
+        let tab = chain.tab();
+        let can_back = !chain.back.is_empty();
+        let can_fwd = !chain.forward.is_empty();
+        let can_up = chain.can_go_up();
         let editing = self.address_editing && gi == self.active_group;
         let path = tab.path.clone();
 
@@ -604,15 +592,14 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_column_header(&mut self, gi: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_column_header(&mut self, gi: usize, k: usize, cx: &mut Context<Self>) -> AnyElement {
         let th = theme();
-        let tab = self.groups[gi].tab();
+        let tab = &self.groups[gi].chain().views[k];
         let (sort, asc) = (tab.sort, tab.ascending);
-        let show = Columns::for_width(self.group_width(gi, window));
         let col = |id: &'static str, label: &'static str, key: SortKey, width: Option<f32>, right: bool, cx: &mut Context<Self>| {
             let arrow = if sort == key { if asc { " ▲" } else { " ▼" } } else { "" };
             div()
-                .id(SharedString::from(format!("{id}-{gi}")))
+                .id(SharedString::from(format!("{id}-{gi}-{k}")))
                 .h_full()
                 .flex()
                 .items_center()
@@ -636,44 +623,36 @@ impl Workspace {
             .border_b_1()
             .border_color(th.border)
             .child(col("col-name", "col_name", SortKey::Name, None, false, cx).pl(px(34.)))
-            .children(show.modified.then(|| col("col-mod", "col_modified", SortKey::Modified, Some(COL_MODIFIED_W), false, cx)))
-            .children(show.kind.then(|| col("col-kind", "col_kind", SortKey::Kind, Some(COL_KIND_W), false, cx)))
-            .children(show.size.then(|| col("col-size", "col_size", SortKey::Size, Some(COL_SIZE_W), true, cx)))
+            .child(col("col-mod", "col_modified", SortKey::Modified, Some(COL_MODIFIED_W), false, cx))
+            .child(col("col-kind", "col_kind", SortKey::Kind, Some(COL_KIND_W), false, cx))
+            .child(col("col-size", "col_size", SortKey::Size, Some(COL_SIZE_W), true, cx))
             .into_any_element()
     }
 
-    fn render_list(&mut self, gi: usize, focus: FocusHandle, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let th = theme();
-        let header = self.render_column_header(gi, window, cx);
-        let tab = self.groups[gi].tab();
-        let count = tab.visible.len();
-        let scroll = tab.scroll.clone();
-        let message: Option<String> = if let Some(e) = &tab.error {
-            Some(e.clone())
-        } else if tab.loading && !tab.loaded_once {
-            Some(t("loading").into())
-        } else if count == 0 && tab.loaded_once {
-            Some(if tab.filter.is_empty() { t("empty_folder") } else { t("no_match") }.into())
-        } else {
-            None
-        };
-        let is_error = tab.error.is_some();
-
-        let list = uniform_list(
-            SharedString::from(format!("list-{gi}")),
-            count,
-            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| this.render_rows(gi, range, window, cx)),
-        )
-        .track_scroll(&scroll)
-        .size_full();
-
+    /// フォルダの列を左から右へ並べる。入りきらない分は横にスクロールする。
+    fn render_columns(&mut self, gi: usize, focus: FocusHandle, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let visible_width = self.group_width(gi, window);
+        let details = if self.settings.show_details { DETAILS_W } else { 0. };
+        let width = column_width(self.settings.column_width, details, visible_width);
+        let step = self.resize.as_ref().and_then(|r| match r.kind {
+            ResizeKind::Column { step, .. } => Some(step),
+            _ => None,
+        });
+        let chain = self.groups[gi].chain_mut();
+        chain.reveal(visible_width, width, step);
+        let (id, scroll, n) = (chain.id, chain.scroll.clone(), chain.views.len());
+        let columns: Vec<AnyElement> = (0..n).map(|k| self.render_list(gi, k, width, cx)).collect();
         div()
+            .id(SharedString::from(format!("columns-{gi}-{id}")))
             .key_context("FileList")
             .track_focus(&focus)
             .flex()
-            .flex_col()
             .flex_1()
             .min_h_0()
+            .overflow_x_scroll()
+            // 縦のホイールは、それぞれの列の中だけを動かす。
+            .restrict_scroll_to_axis()
+            .track_scroll(&scroll)
             .text_size(px(13.))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
                 let m = &ev.keystroke.modifiers;
@@ -690,26 +669,90 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
+            .capture_any_mouse_down(cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                if ev.button == MouseButton::Left {
+                    this.catch_shifted_double_click(gi, ev, window, cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    this.active_group = gi;
+                    window.focus(&this.groups[gi].focus, cx);
+                    cx.notify();
+                }),
+            )
+            .children(columns)
+            .into_any_element()
+    }
+
+    /// 連なりの `k` 番目の列。
+    fn render_list(&mut self, gi: usize, k: usize, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let th = theme();
+        let header = self.settings.show_details.then(|| self.render_column_header(gi, k, cx));
+        let chain = self.groups[gi].chain();
+        let tab = &chain.views[k];
+        let filter: Option<AnyElement> = tab.filter_open.then(|| {
+            if gi == self.active_group && k == chain.active {
+                input_box(self.filter_input.clone(), false)
+            } else {
+                div().h(px(26.)).flex().items_center().px_2().truncate().text_color(th.fg_muted).child(tab.filter.clone()).into_any_element()
+            }
+        });
+        let id = tab.id;
+        let count = tab.visible.len();
+        let scroll = tab.scroll.clone();
+        let message: Option<String> = if let Some(e) = &tab.error {
+            Some(e.clone())
+        } else if tab.loading && !tab.loaded_once && tab.slow {
+            Some(t("loading").into())
+        } else if count == 0 && tab.loaded_once {
+            Some(if tab.filter.is_empty() { t("empty_folder") } else { t("no_match") }.into())
+        } else {
+            None
+        };
+        let is_error = tab.error.is_some();
+
+        let mut list = uniform_list(
+            SharedString::from(format!("list-{id}")),
+            count,
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| this.render_rows(gi, k, range, window, cx)),
+        )
+        .track_scroll(&scroll)
+        .size_full();
+        list.style().restrict_scroll_to_axis = Some(true);
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(width))
+            .h_full()
+            .border_r_1()
+            .border_color(th.tab_border)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                     // 空白部分のクリック：グループをアクティブにして選択を解除
-                    this.active_group = gi;
-                    this.groups[gi].tab_mut().selected.clear();
+                    this.activate_view(gi, k, cx);
+                    this.tab_mut().selected.clear();
                     window.focus(&this.groups[gi].focus, cx);
-                    cx.notify();
+                    this.after_selection(cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    this.active_group = gi;
-                    this.groups[gi].tab_mut().selected.clear();
+                    this.activate_view(gi, k, cx);
+                    this.tab_mut().selected.clear();
                     window.focus(&this.groups[gi].focus, cx);
+                    this.after_selection(cx);
                     this.open_folder_menu(ev.position, window, cx);
                 }),
             )
-            .child(header)
+            .children(header)
+            .children(filter.map(|f| div().flex_none().px_2().py_1().border_b_1().border_color(th.border).child(f)))
             .child(
                 div()
                     .flex_1()
@@ -719,9 +762,10 @@ impl Workspace {
                         d.child(
                             div()
                                 .absolute()
-                                .top(px(24.))
+                                .top(px(12.))
                                 .left_0()
                                 .right_0()
+                                .px_2()
                                 .flex()
                                 .justify_center()
                                 .text_color(if is_error { th.error } else { th.fg_muted })
@@ -730,16 +774,27 @@ impl Workspace {
                     })
                     .relative(),
             )
+            .child(div().absolute().top_0().right(px(-2.)).h_full().child(resize_handle(
+                SharedString::from(format!("column-resize-{id}")),
+                ResizeKind::Column {
+                    width: width - if self.settings.show_details { DETAILS_W } else { 0. },
+                    step: drag_step(k, chain.views.len(), -f32::from(chain.scroll.offset().x) > 2.),
+                },
+                true,
+                cx,
+            )))
             .into_any_element()
     }
 
-    fn render_rows(&mut self, gi: usize, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_rows(&mut self, gi: usize, k: usize, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let th = theme();
         let fmt = self.settings.date_format.clone();
-        let show = Columns::for_width(self.group_width(gi, window));
+        let details = self.settings.show_details;
         let group = &self.groups[gi];
         let focused = group.focus.is_focused(window) || (gi == self.active_group && self.rename.is_some());
-        let tab = group.tab();
+        let chain = group.chain();
+        let focused = focused && k == chain.active;
+        let tab = &chain.views[k];
         let tab_id = tab.id;
         let renaming = self.rename.as_ref().filter(|r| r.group == gi && r.tab_id == tab_id).map(|r| r.path.clone());
         range
@@ -774,15 +829,15 @@ impl Workspace {
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                this.row_click(gi, vi, ev, window, cx);
+                                this.row_click(gi, k, vi, ev, window, cx);
                             }),
                         )
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
-                                this.active_group = gi;
-                                let tab = this.groups[gi].tab_mut();
+                                this.activate_view(gi, k, cx);
+                                let tab = this.tab_mut();
                                 if tab.selected.contains(&vi) {
                                     tab.cursor = Some(vi);
                                 } else {
@@ -803,9 +858,11 @@ impl Workspace {
                                 .pl(px(12.))
                                 .pr_2()
                                 .child(gpui::svg().path(ic).size(px(16.)).flex_none().text_color(color))
-                                .child(name),
+                                .child(name)
+                                // 右に中身の列が開くことを示す。
+                                .when(e.is_dir, |d| d.child(icon("chevron-right", 12., th.fg_muted))),
                         )
-                        .children(show.modified.then(|| {
+                        .children(details.then(|| {
                             div()
                                 .w(px(COL_MODIFIED_W))
                                 .flex_none()
@@ -814,10 +871,10 @@ impl Workspace {
                                 .text_color(th.fg_muted)
                                 .child(fs::format_time(e.modified, &fmt))
                         }))
-                        .children(show.kind.then(|| {
+                        .children(details.then(|| {
                             div().w(px(COL_KIND_W)).flex_none().px_2().truncate().text_color(th.fg_muted).child(icons::kind_label(e))
                         }))
-                        .children(show.size.then(|| {
+                        .children(details.then(|| {
                             div()
                                 .w(px(COL_SIZE_W))
                                 .flex_none()
@@ -833,15 +890,39 @@ impl Workspace {
             .collect()
     }
 
-    fn row_click(&mut self, gi: usize, vi: usize, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_group = gi;
+    /// 1 回目のクリックで列が横にずれると、2 回目は別の項目に当たる。
+    /// そのときは当たった項目ではなく、1 回目に押した項目を開く。
+    fn catch_shifted_double_click(&mut self, gi: usize, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.click_count < 2 {
+            self.last_click = None;
+            return;
+        }
+        let Some(click) = self.last_click.as_ref().filter(|c| c.group == gi) else { return };
+        let chain = self.groups[gi].chain();
+        if chain.scroll.offset().x == click.offset {
+            return;
+        }
+        cx.stop_propagation();
+        // 3 回目以降は、ずれた先の項目を開かないように捨てるだけにする。
+        if ev.click_count == 2
+            && let Some(k) = chain.views.iter().position(|v| v.id == click.tab_id)
+        {
+            let entry = click.entry.clone();
+            self.activate_view(gi, k, cx);
+            self.tab_mut().select_path(&entry.path);
+            self.open_entry(&entry, false, window, cx);
+        }
+    }
+
+    fn row_click(&mut self, gi: usize, k: usize, vi: usize, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate_view(gi, k, cx);
         self.menu = None;
         window.focus(&self.groups[gi].focus, cx);
-        let tab = self.groups[gi].tab_mut();
+        let tab = self.tab_mut();
         if ev.click_count >= 2 {
             tab.select_only(vi);
             if let Some(entry) = tab.entry(vi).cloned() {
-                self.open_entry(&entry, window, cx);
+                self.open_entry(&entry, false, window, cx);
             }
             return;
         }
@@ -851,6 +932,9 @@ impl Workspace {
             tab.toggle(vi);
         } else {
             tab.select_only(vi);
+            let (tab_id, entry) = (tab.id, tab.entry(vi).cloned());
+            let offset = self.groups[gi].chain().scroll.offset().x;
+            self.last_click = entry.map(|entry| RowClick { group: gi, tab_id, entry, offset });
         }
         self.after_selection(cx);
     }
@@ -956,6 +1040,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::refresh))
             .on_action(cx.listener(Self::filter))
             .on_action(cx.listener(Self::toggle_hidden))
+            .on_action(cx.listener(Self::toggle_details))
+            .on_action(cx.listener(Self::column_left))
+            .on_action(cx.listener(Self::column_right))
             .on_action(cx.listener(Self::select_up))
             .on_action(cx.listener(Self::select_down))
             .on_action(cx.listener(Self::select_page_up))
@@ -1000,22 +1087,5 @@ impl Render for Workspace {
             .child(status)
             .children(palette)
             .children(menu)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Columns;
-
-    #[test]
-    fn narrow_list_hides_columns() {
-        let shown = |w: f32| {
-            let c = Columns::for_width(w);
-            (c.modified, c.kind, c.size)
-        };
-        assert_eq!(shown(900.), (true, true, true));
-        assert_eq!(shown(450.), (true, false, true));
-        assert_eq!(shown(300.), (false, false, true));
-        assert_eq!(shown(200.), (false, false, false));
     }
 }

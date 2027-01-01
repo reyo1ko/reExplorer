@@ -12,9 +12,9 @@ actions!(
         NewTab, CloseTab, ReopenClosedTab, NextTab, PrevTab, SplitRight, SplitDown,
         FocusGroup1, FocusGroup2, FocusGroup3, FocusGroup4,
         // ナビゲーション
-        GoBack, GoForward, GoUp, EditPath, Refresh, Filter, ToggleHidden,
+        GoBack, GoForward, GoUp, EditPath, Refresh, Filter, ToggleHidden, ToggleDetails,
         // 一覧
-        SelectUp, SelectDown, SelectPageUp, SelectPageDown, SelectFirst, SelectLast,
+        ColumnLeft, ColumnRight, SelectUp, SelectDown, SelectPageUp, SelectPageDown, SelectFirst, SelectLast,
         ExtendUp, ExtendDown, ExtendPageUp, ExtendPageDown, ExtendFirst, ExtendLast,
         SelectAllItems, OpenSelected, OpenInNewTab, Escape,
         // ファイル操作
@@ -65,6 +65,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-`", OpenTerminal, ws),
         // 一覧にフォーカスがあるときだけ効くもの（テキスト入力と衝突するキー）
         KeyBinding::new("backspace", GoUp, list),
+        KeyBinding::new("left", ColumnLeft, list),
+        KeyBinding::new("right", ColumnRight, list),
         KeyBinding::new("up", SelectUp, list),
         KeyBinding::new("down", SelectDown, list),
         KeyBinding::new("pageup", SelectPageUp, list),
@@ -127,6 +129,7 @@ pub fn palette_commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("cmd_refresh", Refresh.boxed_clone()),
         ("cmd_filter", Filter.boxed_clone()),
         ("cmd_toggle_hidden", ToggleHidden.boxed_clone()),
+        ("cmd_toggle_details", ToggleDetails.boxed_clone()),
         ("cmd_select_all", SelectAllItems.boxed_clone()),
         ("cmd_open_new_tab", OpenInNewTab.boxed_clone()),
         ("cmd_copy", CopyFiles.boxed_clone()),

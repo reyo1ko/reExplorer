@@ -1,17 +1,266 @@
-//! タブ（1 つのフォルダビュー）の状態。描画と I/O は持たない。
+//! タブの状態。タブ（`Chain`）は、左から右へ連なるフォルダの列（`Tab`）を持つ。描画と I/O は持たない。
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use gpui::UniformListScrollHandle;
+use gpui::{ScrollHandle, UniformListScrollHandle, point, px};
 
 use crate::fs::{Entry, SortKey, sort_entries};
 
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 同じ場所か。Windows のパスなので大文字と小文字は区別しない。
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || Path::new(&a.to_string_lossy().to_lowercase()) == Path::new(&b.to_string_lossy().to_lowercase())
+}
+
+/// `root` から `deep` までのフォルダを、浅い順に並べる。つながっていなければ `root` だけ。
+fn lineage(root: &Path, deep: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![deep.to_path_buf()];
+    while !same_path(&paths[paths.len() - 1], root) {
+        let last = &paths[paths.len() - 1];
+        if last.as_os_str().is_empty() {
+            return vec![root.to_path_buf()];
+        }
+        let parent = last.parent().map(Path::to_path_buf).unwrap_or_default();
+        paths.push(parent);
+    }
+    paths.reverse();
+    paths
+}
+
+/// 履歴の 1 件：左端の列、操作していた列、右端の列。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    root: PathBuf,
+    at: PathBuf,
+    deep: PathBuf,
+}
+
+/// 1 つのタブ。フォルダを選ぶたびに、その中身の列が右に連なる。
+///
+/// 読み込みが済んだ列では「選択がフォルダ 1 つだけなら、次の列はそのフォルダ。それ以外なら次の列はない」
+/// が成り立つ（`sync_child` が保つ）。
+pub struct Chain {
+    pub id: u64,
+    pub views: Vec<Tab>,
+    /// 操作中の列。
+    pub active: usize,
+    /// VS Code のプレビュータブ（斜体、次のシングルクリックで置き換わる）。
+    pub preview: bool,
+    pub back: Vec<Place>,
+    pub forward: Vec<Place>,
+    pub scroll: ScrollHandle,
+    /// 最後に横スクロールを合わせたときの状態（操作中の列、右端の列、表示幅、列の幅）。
+    shown: (u64, u64, i32, i32),
+}
+
+impl Chain {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            id: next_id(),
+            views: vec![Tab::new(path)],
+            active: 0,
+            preview: false,
+            back: Vec::new(),
+            forward: Vec::new(),
+            scroll: ScrollHandle::new(),
+            shown: Default::default(),
+        }
+    }
+
+    /// `root` から `deep` までの列を開いた状態で作る。
+    pub fn restore(root: PathBuf, deep: PathBuf) -> Self {
+        let mut chain = Self::new(root.clone());
+        chain.go_to(Place { root, at: deep.clone(), deep });
+        chain
+    }
+
+    pub fn tab(&self) -> &Tab {
+        &self.views[self.active]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.views[self.active]
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.views[0].path
+    }
+
+    pub fn deepest(&self) -> &Path {
+        &self.views[self.views.len() - 1].path
+    }
+
+    pub fn position(&self, path: &Path) -> Option<usize> {
+        self.views.iter().position(|v| same_path(&v.path, path))
+    }
+
+    fn place(&self) -> Place {
+        Place { root: self.root().into(), at: self.tab().path.clone(), deep: self.deepest().into() }
+    }
+
+    /// 移動する前に、今の場所を履歴に積む。
+    pub fn remember(&mut self) {
+        let place = self.place();
+        if self.back.last() != Some(&place) {
+            self.back.push(place);
+        }
+        if self.back.len() > 100 {
+            self.back.remove(0);
+        }
+        self.forward.clear();
+    }
+
+    /// `path` へ移動する。連なりの中にあればその列まで戻り、なければ新しい左端にする。
+    pub fn navigate(&mut self, path: PathBuf) {
+        if self.tab().path == path {
+            return;
+        }
+        self.remember();
+        if let Some(k) = self.position(&path) {
+            self.views.truncate(k + 1);
+            self.active = k;
+            self.views[k].selected.clear();
+        } else {
+            self.views = vec![Tab::new(path)];
+            self.active = 0;
+        }
+    }
+
+    pub fn can_go_up(&self) -> bool {
+        self.active > 0 || self.views[0].parent().is_some()
+    }
+
+    /// 親フォルダへ。左に列があればそこへ移り、左端なら親の列を左に足す。
+    pub fn go_up(&mut self) -> bool {
+        if self.active > 0 {
+            self.remember();
+            self.active -= 1;
+            return true;
+        }
+        let Some(parent) = self.views[0].parent() else { return false };
+        self.remember();
+        let mut view = Tab::new(parent);
+        (view.sort, view.ascending) = (self.views[0].sort, self.views[0].ascending);
+        view.pending_select = Some(self.views[0].path.clone());
+        self.views.insert(0, view);
+        true
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        let Some(prev) = self.back.pop() else { return false };
+        self.forward.push(self.place());
+        self.go_to(prev);
+        true
+    }
+
+    pub fn go_forward(&mut self) -> bool {
+        let Some(next) = self.forward.pop() else { return false };
+        self.back.push(self.place());
+        self.go_to(next);
+        true
+    }
+
+    /// 今ある列のうち共通する分は残して、`place` の列を並べ直す。
+    fn go_to(&mut self, place: Place) {
+        let paths = lineage(&place.root, &place.deep);
+        let (sort, ascending) = (self.views[0].sort, self.views[0].ascending);
+        let keep = self.views.iter().zip(&paths).take_while(|(v, p)| same_path(&v.path, p)).count();
+        self.views.truncate(keep);
+        for p in &paths[keep..] {
+            let mut view = Tab::new(p.clone());
+            (view.sort, view.ascending) = (sort, ascending);
+            self.views.push(view);
+        }
+        for (view, child) in self.views.iter_mut().zip(&paths[1..]) {
+            view.select_path(child);
+        }
+        let last = self.views.len() - 1;
+        self.views[last].selected.clear();
+        self.active = self.position(&place.at).unwrap_or(last);
+    }
+
+    /// 列 `k` の選択に合わせて、右の列を開くか閉じる。新しく開いたら true（読み込みは呼び出し側）。
+    pub fn sync_child(&mut self, k: usize) -> bool {
+        let Some(view) = self.views.get(k).filter(|v| v.loaded_once) else { return false };
+        let folder = if view.selected.len() == 1 {
+            view.selected.first().and_then(|&i| view.entry(i)).filter(|e| e.is_dir).map(|e| e.path.clone())
+        } else {
+            None
+        };
+        if let (Some(f), Some(next)) = (&folder, self.views.get(k + 1))
+            && same_path(f, &next.path)
+        {
+            return false;
+        }
+        let (sort, ascending) = (view.sort, view.ascending);
+        self.views.truncate(k + 1);
+        self.active = self.active.min(k);
+        let Some(folder) = folder else { return false };
+        let mut child = Tab::new(folder);
+        (child.sort, child.ascending) = (sort, ascending);
+        self.views.push(child);
+        true
+    }
+
+    /// 操作中の列と、その右隣の列が見える位置まで横にスクロールする。
+    /// 列や幅が変わったときだけ動かし、手でスクロールした位置は保つ。
+    /// 幅のドラッグ中（`drag_step`）は、つかんだ境界がマウスからずれないように、寄せている端を保つ。
+    pub fn reveal(&mut self, width: f32, column: f32, drag_step: Option<f32>) {
+        let now = (self.tab().id, self.views[self.views.len() - 1].id, width.round() as i32, column.round() as i32);
+        if self.shown == now {
+            return;
+        }
+        self.shown = now;
+        if let Some(step) = drag_step {
+            if step < 0. {
+                let left = (self.views.len() as f32 * column - width).max(0.);
+                self.scroll.set_offset(point(px(-left), px(0.)));
+            }
+            return;
+        }
+        let start = self.active as f32 * column;
+        let end = (self.active + 2).min(self.views.len()) as f32 * column;
+        let left = reveal_left(-f32::from(self.scroll.offset().x), width, start, end);
+        self.scroll.set_offset(point(px(-left), px(0.)));
+    }
+}
+
+/// 既定で横に並べて見せる階層の数。これより深く進むと、親の列から順に左へ隠れる。
+const VISIBLE_LEVELS: f32 = 3.;
+pub const MIN_COLUMN_W: f32 = 140.;
+
+/// 幅 `area` の場所に並べる列 1 つの幅。`setting` が 0 なら `VISIBLE_LEVELS` 列がちょうど入る幅。
+/// `details` は更新日時などに使う幅で、名前の部分は `MIN_COLUMN_W` より狭くしない。
+pub fn column_width(setting: f32, details: f32, area: f32) -> f32 {
+    if setting > 0. {
+        setting.max(MIN_COLUMN_W) + details
+    } else {
+        (area / VISIBLE_LEVELS).floor().max(MIN_COLUMN_W + details)
+    }
+}
+
+/// `n` 列のうち `k` 番目の列の幅を 1 変えたときに、その右端が画面上で動く量。
+/// 横にずれて右端の列に寄っているときは、右の列が押し広げるので左へ動く。
+pub fn drag_step(k: usize, n: usize, scrolled: bool) -> f32 {
+    let right = n - 1 - k;
+    if scrolled && right > 0 { -(right as f32) } else { (k + 1) as f32 }
+}
+
+/// 左端が `left`、幅が `width` の窓に `start..end` を入れるための左端。入りきらなければ `start` を優先する。
+fn reveal_left(left: f32, width: f32, start: f32, end: f32) -> f32 {
+    left.max(end - width).min(start).max(0.)
+}
+
+/// 1 つの列（1 つのフォルダの一覧）。
 pub struct Tab {
     pub id: u64,
     pub path: PathBuf,
-    pub back: Vec<PathBuf>,
-    pub forward: Vec<PathBuf>,
     pub entries: Vec<Entry>,
     /// 表示中の項目（`entries` の添字）。隠しファイルとフィルタを反映した後のもの。
     pub visible: Vec<usize>,
@@ -25,23 +274,23 @@ pub struct Tab {
     pub filter_open: bool,
     pub loading: bool,
     pub loaded_once: bool,
+    /// 読み込みに時間がかかっている（それまでは「読み込み中」を出さず、ちらつきを防ぐ）。
+    pub slow: bool,
     pub error: Option<String>,
-    /// VS Code のプレビュータブ（斜体、次のシングルクリックで置き換わる）。
-    pub preview: bool,
     pub scroll: UniformListScrollHandle,
     pub load_gen: u64,
     /// 読み込み完了後に選択する項目と、続けて名前変更を始めるか。
     pub pending_select: Option<PathBuf>,
     pub pending_rename: bool,
+    /// 読み込み完了後に、何も選んでいなければ先頭を選ぶ。
+    pub select_first: bool,
 }
 
 impl Tab {
-    pub fn new(id: u64, path: PathBuf) -> Self {
+    pub fn new(path: PathBuf) -> Self {
         Self {
-            id,
+            id: next_id(),
             path,
-            back: Vec::new(),
-            forward: Vec::new(),
             entries: Vec::new(),
             visible: Vec::new(),
             selected: BTreeSet::new(),
@@ -53,12 +302,13 @@ impl Tab {
             filter_open: false,
             loading: false,
             loaded_once: false,
+            slow: false,
             error: None,
-            preview: false,
             scroll: UniformListScrollHandle::new(),
             load_gen: 0,
             pending_select: None,
             pending_rename: false,
+            select_first: false,
         }
     }
 
@@ -82,37 +332,6 @@ impl Tab {
         self.cursor.and_then(|c| self.entry(c))
     }
 
-    /// 移動先を履歴に積んで切り替える（読み込みは呼び出し側）。
-    pub fn navigate(&mut self, path: PathBuf) {
-        if path == self.path {
-            return;
-        }
-        let old = std::mem::replace(&mut self.path, path);
-        self.back.push(old);
-        if self.back.len() > 100 {
-            self.back.remove(0);
-        }
-        self.forward.clear();
-        self.reset_view();
-    }
-
-    pub fn go_back(&mut self) -> bool {
-        let Some(prev) = self.back.pop() else { return false };
-        let cur = std::mem::replace(&mut self.path, prev);
-        self.pending_select = Some(cur.clone());
-        self.forward.push(cur);
-        self.reset_view();
-        true
-    }
-
-    pub fn go_forward(&mut self) -> bool {
-        let Some(next) = self.forward.pop() else { return false };
-        let cur = std::mem::replace(&mut self.path, next);
-        self.back.push(cur);
-        self.reset_view();
-        true
-    }
-
     /// 親フォルダへ。ドライブのルートからは「PC」へ。
     pub fn parent(&self) -> Option<PathBuf> {
         if self.path.as_os_str().is_empty() {
@@ -121,16 +340,12 @@ impl Tab {
         Some(self.path.parent().map(Path::to_path_buf).unwrap_or_default())
     }
 
-    fn reset_view(&mut self) {
-        self.entries.clear();
-        self.visible.clear();
-        self.selected.clear();
-        self.cursor = None;
-        self.anchor = None;
-        self.filter.clear();
-        self.filter_open = false;
-        self.error = None;
-        self.loaded_once = false;
+    /// `path` の項目を選ぶ。まだ読み込んでいなければ、読み込んだ後に選ぶ。
+    pub fn select_path(&mut self, path: &Path) {
+        match (0..self.visible.len()).find(|&i| self.entry(i).is_some_and(|e| same_path(&e.path, path))) {
+            Some(i) => self.move_cursor_to(i, false),
+            None => self.pending_select = Some(path.to_path_buf()),
+        }
     }
 
     /// 読み込んだ項目を反映する。選択は可能な限りパスで引き継ぐ。
@@ -171,6 +386,7 @@ impl Tab {
         self.selected.clear();
         self.cursor = None;
         let pending = self.pending_select.take();
+        let mut pending_at = None;
         for (vi, &ei) in self.visible.iter().enumerate() {
             let p = &self.entries[ei].path;
             if keep.contains(p) {
@@ -179,11 +395,14 @@ impl Tab {
             if cursor_path.as_ref() == Some(p) {
                 self.cursor = Some(vi);
             }
-            if pending.as_ref() == Some(p) {
-                self.selected.clear();
-                self.selected.insert(vi);
-                self.cursor = Some(vi);
+            if pending.as_ref().is_some_and(|x| same_path(x, p)) {
+                pending_at = Some(vi);
             }
+        }
+        // 引き継いだ選択より優先する。名前の変更はカーソルの項目に効くので、並び順に左右されてはいけない。
+        if let Some(vi) = pending_at {
+            self.selected = BTreeSet::from([vi]);
+            self.cursor = Some(vi);
         }
         if self.cursor.is_none() && !self.visible.is_empty() {
             self.cursor = self.selected.iter().next().copied();
@@ -270,5 +489,150 @@ impl Tab {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, is_dir: bool) -> Entry {
+        let path = PathBuf::from(path);
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        Entry { name, path, is_dir, ..Default::default() }
+    }
+
+    fn paths(chain: &Chain) -> Vec<String> {
+        chain.views.iter().map(|v| v.path.to_string_lossy().into_owned()).collect()
+    }
+
+    /// `C:\w` に a, b（フォルダ）と f.txt があり、`a` を選んで右に開いた状態。
+    fn opened() -> Chain {
+        let mut chain = Chain::new("C:\\w".into());
+        chain.views[0]
+            .set_entries(vec![entry("C:\\w\\a", true), entry("C:\\w\\b", true), entry("C:\\w\\f.txt", false)], false);
+        chain.views[0].select_only(0);
+        assert!(chain.sync_child(0));
+        chain
+    }
+
+    #[test]
+    fn selection_opens_and_closes_child() {
+        let mut chain = opened();
+        assert_eq!(paths(&chain), ["C:\\w", "C:\\w\\a"]);
+        assert_eq!(chain.active, 0);
+        // 同じ選択なら開き直さない
+        assert!(!chain.sync_child(0));
+        // 別のフォルダなら入れ替わる
+        chain.views[0].select_only(1);
+        assert!(chain.sync_child(0));
+        assert_eq!(paths(&chain), ["C:\\w", "C:\\w\\b"]);
+        // 複数選択とファイルでは閉じる
+        chain.views[0].toggle(0);
+        assert!(!chain.sync_child(0));
+        assert_eq!(chain.views.len(), 1);
+        chain.views[0].select_only(2);
+        assert!(!chain.sync_child(0));
+        assert_eq!(chain.views.len(), 1);
+    }
+
+    #[test]
+    fn pending_item_wins_over_kept_selection() {
+        // 新しい項目が、前のカーソルより上と下のどちらに並んでも、それだけが選ばれる。
+        for new in ["C:\\w\\0", "C:\\w\\z"] {
+            let mut tab = Tab::new("C:\\w".into());
+            tab.set_entries(vec![entry("C:\\w\\m", true)], false);
+            tab.select_only(0);
+            tab.pending_select = Some(new.into());
+            tab.set_entries(vec![entry("C:\\w\\m", true), entry(new, true)], false);
+            assert_eq!(tab.cursor_entry().unwrap().path, Path::new(new));
+            assert_eq!(tab.selected_paths(), [PathBuf::from(new)]);
+        }
+    }
+
+    #[test]
+    fn three_levels_fit_and_the_fourth_pushes_the_parent_out() {
+        let area = 1000.;
+        let w = column_width(0., 0., area);
+        // 操作中の列 `active` までと、その右隣が開いているときの左端。
+        let left = |from, active: f32| reveal_left(from, area, active * w, (active + 2.) * w);
+        assert_eq!(left(0., 0.), 0.);
+        assert_eq!(left(0., 1.), 0.); // 3 階層目まではずれない
+        let fourth = left(0., 2.);
+        assert!((fourth - w).abs() < 3., "2 階層目が左端に来る: {fourth}");
+        assert!((left(fourth, 3.) - 2. * w).abs() < 3.);
+        // 手で決めた幅と、狭い場所での下限。
+        assert_eq!(column_width(200., 360., area), 560.);
+        assert_eq!(column_width(0., 0., 300.), MIN_COLUMN_W);
+        // ずれていなければ左から、ずれていれば右から数えた分だけ境界が動く。
+        assert_eq!(drag_step(1, 3, false), 2.);
+        assert_eq!(drag_step(1, 4, true), -2.);
+        assert_eq!(drag_step(3, 4, true), 4.);
+    }
+
+    #[test]
+    fn child_closes_when_folder_disappears() {
+        let mut chain = opened();
+        chain.active = 1;
+        chain.views[0].set_entries(vec![entry("C:\\w\\b", true)], false);
+        assert!(!chain.sync_child(0));
+        assert_eq!(paths(&chain), ["C:\\w"]);
+        assert_eq!(chain.active, 0);
+    }
+
+    #[test]
+    fn unloaded_column_keeps_children() {
+        let mut chain = Chain::restore("C:\\w".into(), "C:\\w\\a\\x".into());
+        assert_eq!(paths(&chain), ["C:\\w", "C:\\w\\a", "C:\\w\\a\\x"]);
+        assert!(!chain.sync_child(0));
+        assert_eq!(chain.views.len(), 3);
+        // 読み込むと、途中のフォルダが選ばれ、右の列はそのまま残る
+        chain.views[0].set_entries(vec![entry("C:\\w\\A", true), entry("C:\\w\\b", true)], false);
+        assert!(!chain.sync_child(0));
+        assert_eq!(chain.views.len(), 3);
+        assert_eq!(chain.views[0].selected_paths(), [PathBuf::from("C:\\w\\A")]);
+    }
+
+    #[test]
+    fn up_adds_parent_and_history_restores_columns() {
+        let mut chain = opened();
+        assert!(chain.go_up());
+        assert_eq!(paths(&chain), ["C:\\", "C:\\w", "C:\\w\\a"]);
+        assert_eq!(chain.active, 0);
+        assert!(chain.go_back());
+        assert_eq!(paths(&chain), ["C:\\w", "C:\\w\\a"]);
+        chain.navigate("D:\\z".into());
+        assert_eq!(paths(&chain), ["D:\\z"]);
+        assert!(chain.forward.is_empty());
+        assert!(chain.go_back());
+        assert_eq!(paths(&chain), ["C:\\w", "C:\\w\\a"]);
+        assert!(chain.go_forward());
+        assert_eq!(paths(&chain), ["D:\\z"]);
+    }
+
+    #[test]
+    fn navigate_inside_chain_returns_to_column() {
+        let mut chain = opened();
+        chain.active = 1;
+        chain.navigate("C:\\w".into());
+        assert_eq!(paths(&chain), ["C:\\w"]);
+        assert!(chain.views[0].selected.is_empty());
+    }
+
+    #[test]
+    fn lineage_reaches_root() {
+        let l = |a: &str, b: &str| lineage(Path::new(a), Path::new(b)).len();
+        assert_eq!(l("", "C:\\w\\a"), 4);
+        assert_eq!(l("C:\\w", "C:\\w"), 1);
+        assert_eq!(l("D:\\", "C:\\w"), 1);
+    }
+
+    #[test]
+    fn reveal_keeps_active_column_visible() {
+        assert_eq!(reveal_left(0., 500., 0., 480.), 0.);
+        assert_eq!(reveal_left(0., 500., 240., 720.), 220.);
+        assert_eq!(reveal_left(400., 500., 240., 720.), 240.);
+        // 2 列入らないときは、操作中の列を優先する
+        assert_eq!(reveal_left(0., 300., 240., 720.), 240.);
     }
 }

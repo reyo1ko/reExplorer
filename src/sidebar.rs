@@ -340,9 +340,7 @@ impl Workspace {
                                         if f32::from(ev.position.x) < chevron_end {
                                             this.toggle_tree_node(p_click.clone(), cx);
                                         } else if ev.click_count >= 2 {
-                                            if let Some(tab) = this.groups.get_mut(this.active_group).map(|g| g.tab_mut()) {
-                                                tab.preview = false;
-                                            }
+                                            this.groups[this.active_group].chain_mut().preview = false;
                                             this.toggle_tree_node(p_click.clone(), cx);
                                         } else {
                                             this.open_in_preview_tab(p_click.clone(), window, cx);
@@ -404,7 +402,7 @@ impl Workspace {
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             if ev.click_count >= 2 {
-                                this.tab_mut().preview = false;
+                                this.groups[this.active_group].chain_mut().preview = false;
                                 cx.notify();
                             } else {
                                 this.open_in_preview_tab(p1.clone(), window, cx);

@@ -100,6 +100,7 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("menu_sort_modified", "更新日時で並べ替え", "Sort by Date Modified"),
     ("menu_sort_kind", "種類で並べ替え", "Sort by Type"),
     ("menu_sort_size", "サイズで並べ替え", "Sort by Size"),
+    ("menu_show_details", "更新日時・種類・サイズを表示", "Show Date, Type and Size"),
     ("menu_show_hidden", "隠しファイルを表示", "Show Hidden Files"),
     // コマンド名
     ("cmd_palette", "コマンド パレット", "Command Palette"),
@@ -128,6 +129,7 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("cmd_edit_path", "パスを入力", "Edit Path"),
     ("cmd_refresh", "再読み込み", "Refresh"),
     ("cmd_filter", "フィルター", "Filter"),
+    ("cmd_toggle_details", "更新日時・種類・サイズの表示切替", "Toggle Date, Type and Size"),
     ("cmd_toggle_hidden", "隠しファイルの表示切替", "Toggle Hidden Files"),
     ("cmd_copy", "コピー", "Copy"),
     ("cmd_cut", "切り取り", "Cut"),

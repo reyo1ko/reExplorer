@@ -361,6 +361,8 @@ impl Workspace {
                 .hint(keys(&ToggleHidden))
                 .checked(self.settings.show_hidden)
                 .separated(),
+            MenuItem::new(t("menu_show_details"), |this, w, cx| this.toggle_details(&ToggleDetails, w, cx))
+                .checked(self.settings.show_details),
             MenuItem::new(t("cmd_refresh"), |this, w, cx| this.refresh(&Refresh, w, cx)).hint(keys(&Refresh)),
             MenuItem::new(t("menu_split_right"), |this, w, cx| this.split(false, w, cx))
                 .hint(keys(&SplitRight))

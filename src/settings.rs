@@ -14,6 +14,10 @@ pub struct Settings {
     pub font_family: String,
     pub font_size: f32,
     pub show_hidden: bool,
+    /// 一覧に更新日時・種類・サイズの列を出す。
+    pub show_details: bool,
+    /// 右に連なる列の幅（更新日時などを除いた、名前の部分）。0 なら 3 階層分がちょうど並ぶ幅。
+    pub column_width: f32,
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
     pub preview_visible: bool,
@@ -33,6 +37,8 @@ impl Default for Settings {
             font_family: "Segoe UI".into(),
             font_size: 13.0,
             show_hidden: false,
+            show_details: false,
+            column_width: 0.0,
             sidebar_visible: true,
             sidebar_width: 260.0,
             preview_visible: false,
@@ -58,7 +64,10 @@ pub struct Session {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionGroup {
+    /// 各タブの左端の列のフォルダ。
     pub tabs: Vec<PathBuf>,
+    /// 各タブの右端の列のフォルダ（`tabs` と同じ並び）。
+    pub columns: Vec<PathBuf>,
     pub active: usize,
     pub weight: f32,
 }
