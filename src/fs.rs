@@ -7,8 +7,10 @@ use std::time::SystemTime;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 
-const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+/// HIDDEN と SYSTEM。
+const HIDDEN: u32 = 0x2 | 0x4;
+/// 中身が手元になく、読むとダウンロードが始まるもの（OFFLINE、RECALL_ON_OPEN、RECALL_ON_DATA_ACCESS）。
+const CLOUD_ONLY: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
 
 #[derive(Clone, Debug, Default)]
 pub struct Entry {
@@ -21,6 +23,8 @@ pub struct Entry {
     pub hidden: bool,
     /// シンボリックリンクかジャンクション。
     pub is_link: bool,
+    /// クラウド上にだけあるファイル。
+    pub cloud: bool,
 }
 
 impl Entry {
@@ -35,13 +39,33 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SortKey {
     #[default]
     Name,
     Modified,
     Kind,
     Size,
+}
+
+impl SortKey {
+    const NAMES: [(SortKey, &str); 4] =
+        [(SortKey::Name, "name"), (SortKey::Modified, "modified"), (SortKey::Kind, "kind"), (SortKey::Size, "size")];
+
+    /// 設定に書く名前。
+    pub fn name(self) -> &'static str {
+        Self::NAMES.iter().find(|(k, _)| *k == self).map_or("name", |(_, n)| n)
+    }
+
+    /// 知らない名前なら、名前順。
+    pub fn parse(name: &str) -> Self {
+        Self::NAMES.iter().find(|(_, n)| *n == name).map_or(SortKey::Name, |(k, _)| *k)
+    }
+}
+
+/// ファイルやフォルダの名前に使えるか。区切り文字を許すと、名前の変更で別の場所へ移ってしまう。
+pub fn valid_name(name: &str) -> bool {
+    !name.chars().any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
 }
 
 /// フォルダの中身を読む。`path` が空なら「PC」（ドライブ一覧）を返す。
@@ -61,6 +85,8 @@ pub fn read_dir(path: &Path) -> std::io::Result<Vec<Entry>> {
             Ok(m) => (m.is_dir(), if m.is_dir() { 0 } else { m.len() }, m.modified().ok(), attributes(&m)),
             Err(_) => (false, 0, None, 0),
         };
+        // 隠すかどうかは、リンクの先ではなくリンク自体で決まる（NetHood など）。
+        let own = if is_link { item.metadata().map_or(0, |m| attributes(&m)) } else { attrs };
         out.push(Entry {
             name,
             path: p,
@@ -68,11 +94,17 @@ pub fn read_dir(path: &Path) -> std::io::Result<Vec<Entry>> {
             is_drive: false,
             size,
             modified,
-            hidden: attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0,
+            hidden: own & HIDDEN != 0,
             is_link,
+            cloud: !is_dir && attrs & CLOUD_ONLY != 0,
         });
     }
     Ok(out)
+}
+
+/// 隠しフォルダか。
+pub fn is_hidden(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| attributes(&m) & HIDDEN != 0)
 }
 
 /// 読み込みに失敗した理由。
@@ -80,21 +112,53 @@ pub struct LoadError {
     pub message: String,
     /// フォルダがなくなっている（ネットワークにつながらない場合などは含まない）。
     pub missing: bool,
+    pub stamp: Option<SystemTime>,
 }
 
 /// 読み込んだ中身と、そのときのフォルダの更新日時。
 pub struct Listing {
     pub entries: Vec<Entry>,
     pub stamp: Option<SystemTime>,
+    pub digest: u64,
+}
+
+/// 項目の名前、大きさ、更新日時をまとめた値。フォルダの更新日時では分からない、ファイルの書き換えに気づくために使う。
+/// 並び順にはよらない。
+pub fn digest(entries: &[Entry]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let one = |e: &Entry| {
+        let mut h = DefaultHasher::new();
+        (&e.name, e.is_dir, e.size, e.modified, e.hidden, e.cloud).hash(&mut h);
+        h.finish()
+    };
+    entries.iter().map(one).fold(0, u64::wrapping_add)
+}
+
+/// フォルダが変わったかを調べた結果。
+#[derive(Clone, Copy)]
+pub struct Check {
+    pub stamp: Option<SystemTime>,
+    /// 中身まで調べたときだけ。
+    digest: Option<u64>,
+}
+
+impl Check {
+    pub fn differs(&self, stamp: Option<SystemTime>, digest: u64) -> bool {
+        self.stamp != stamp || self.digest.is_some_and(|d| d != digest)
+    }
+}
+
+pub fn check(path: &Path, deep: bool) -> Check {
+    Check { stamp: stamp(path), digest: if deep { read_dir(path).ok().map(|e| digest(&e)) } else { None } }
 }
 
 pub fn load(path: &Path) -> Result<Listing, LoadError> {
     // 読んでいる間の変更を見落とさないよう、日時は先に調べる。
     let stamp = stamp(path);
     match read_dir(path) {
-        Ok(entries) => Ok(Listing { entries, stamp }),
+        Ok(entries) => Ok(Listing { digest: digest(&entries), entries, stamp }),
         // 2 = ファイルがない、3 = パスがない
-        Err(e) => Err(LoadError { missing: matches!(e.raw_os_error(), Some(2 | 3)), message: e.to_string() }),
+        Err(e) => Err(LoadError { missing: matches!(e.raw_os_error(), Some(2 | 3)), stamp, message: e.to_string() }),
     }
 }
 
@@ -205,11 +269,20 @@ pub fn format_size(size: u64) -> String {
     if v >= 100.0 { format!("{v:.0} {}", UNITS[u]) } else { format!("{v:.1} {}", UNITS[u]) }
 }
 
+pub const DATE_FORMAT: &str = "%Y/%m/%d %H:%M";
+
+/// 更新日時を `fmt` の書式にする。書式が正しくなければ既定の書式を使う。
 pub fn format_time(t: Option<SystemTime>, fmt: &str) -> String {
     match t {
         Some(t) => {
+            use std::fmt::Write;
             let dt: chrono::DateTime<chrono::Local> = t.into();
-            dt.format(fmt).to_string()
+            let mut out = String::new();
+            // 書式の書き間違いは Err になる。to_string() では、そこでアプリが落ちる。
+            if write!(out, "{}", dt.format(fmt)).is_err() {
+                return dt.format(DATE_FORMAT).to_string();
+            }
+            out
         }
         None => String::new(),
     }
@@ -240,7 +313,8 @@ pub fn expand_path(input: &str) -> PathBuf {
         }
     }
     out.push_str(rest);
-    if let Some(stripped) = out.strip_prefix('~')
+    // `~$見積.xlsx` のような名前は、ホームと取り違えない。
+    if let Some(stripped) = out.strip_prefix('~').filter(|s| s.is_empty() || s.starts_with(['\\', '/']))
         && let Some(home) = dirs::home_dir()
     {
         return home.join(stripped.trim_start_matches(['\\', '/']));
@@ -250,6 +324,70 @@ pub fn expand_path(input: &str) -> PathBuf {
         out.push('\\');
     }
     PathBuf::from(out)
+}
+
+/// 入力されたパスを、`base`（今のフォルダ）から見た完全なパスにする。`..` や `/` も解決する。
+pub fn resolve(input: &str, base: &Path) -> PathBuf {
+    let path = base.join(expand_path(input));
+    if !path.is_absolute() {
+        return path;
+    }
+    // 組み立て直して、末尾の区切りを取る。
+    std::path::absolute(&path).unwrap_or(path).components().collect()
+}
+
+/// 大文字と小文字を、実際の名前に合わせる。リンクなどで別の場所になるときは、そのまま返す。
+pub fn real_case(path: PathBuf) -> PathBuf {
+    let real = std::fs::canonicalize(&path).ok().map(|p| PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\")));
+    real.filter(|r| crate::tab::same_path(r, &path)).unwrap_or(path)
+}
+
+/// 名前が条件に合うか。どちらも小文字で渡す。`*` か `?` があれば名前全体と、なければ一部と比べる。
+pub fn name_matches(name: &str, pattern: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return name.contains(pattern);
+    }
+    let (n, p): (Vec<char>, Vec<char>) = (name.chars().collect(), pattern.chars().collect());
+    let (mut i, mut j) = (0, 0);
+    // 最後に見た `*` と、そこで飲み込んだところ。合わなければ 1 文字延ばしてやり直す。
+    let mut star: Option<(usize, usize)> = None;
+    while i < n.len() {
+        if p.get(j) == Some(&'*') {
+            star = Some((j, i));
+            j += 1;
+        } else if p.get(j).is_some_and(|&c| c == '?' || c == n[i]) {
+            i += 1;
+            j += 1;
+        } else if let Some((at, eaten)) = star {
+            star = Some((at, eaten + 1));
+            i = eaten + 1;
+            j = at + 1;
+        } else {
+            return false;
+        }
+    }
+    p[j..].iter().all(|&c| c == '*')
+}
+
+/// フォルダの中全体の、ファイルの数と合計の大きさ。リンクの先は数えない。`cancel` が立ったら None。
+pub fn total(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> Option<(u64, u64)> {
+    let (mut files, mut bytes) = (0, 0);
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                stack.push(e.path());
+            } else if kind.is_file() {
+                files += 1;
+                bytes += e.metadata().map_or(0, |m| m.len());
+            }
+        }
+    }
+    Some((files, bytes))
 }
 
 /// パンくずリスト用にパスを分解する。`C:\a\b` → [("C:", C:\), ("a", C:\a), ("b", C:\a\b)]
@@ -335,6 +473,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn names_cannot_point_elsewhere() {
+        for bad in ["sub\\b.txt", "a/b", "C:x", "a:b", "what?", "a\tb"] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+        for good in ["見積 (2).txt", ".gitignore", "a;b"] {
+            assert!(valid_name(good), "{good}");
+        }
+    }
+
+    #[test]
+    fn files_not_on_this_pc_are_marked() {
+        let d = test_dir("cloud");
+        for name in ["here.txt", "away.txt"] {
+            std::fs::write(d.join(name), "x").unwrap();
+        }
+        // 手元に中身がないことを示す属性だけを付ける。
+        let set = std::process::Command::new("attrib").arg("+O").arg(d.join("away.txt")).status().unwrap();
+        assert!(set.success());
+        let marked: Vec<_> = read_dir(&d).unwrap().into_iter().filter(|e| e.cloud).map(|e| e.name).collect();
+        assert_eq!(marked, ["away.txt"]);
+    }
+
+    #[test]
+    fn hidden_links_are_hidden() {
+        let d = test_dir("hidden-link");
+        std::fs::create_dir(d.join("real")).unwrap();
+        let run = |args: &[&str]| std::process::Command::new("cmd").arg("/c").args(args).current_dir(&*d).output().unwrap().status;
+        assert!(run(&["mklink", "/J", "link", "real"]).success());
+        assert!(run(&["attrib", "+H", "link", "/L"]).success());
+        let hidden: Vec<_> = read_dir(&d).unwrap().into_iter().filter(|e| e.hidden).map(|e| e.name).collect();
+        assert_eq!(hidden, ["link"]);
+        assert!(is_hidden(&d.join("link")) && !is_hidden(&d.join("real")));
+    }
+
+    #[test]
     fn natural_order() {
         let mut v = vec!["a10", "a2", "A1", "b", "a02x"];
         v.sort_by(|a, b| natural_cmp(a, b));
@@ -367,7 +540,67 @@ mod tests {
     fn expand() {
         assert_eq!(expand_path("D:"), PathBuf::from(r"D:\"));
         assert_eq!(expand_path("\"C:\\x\""), PathBuf::from(r"C:\x"));
+        assert_eq!(expand_path("~$a.xlsx"), PathBuf::from("~$a.xlsx"));
+        assert_eq!(expand_path("~/x"), dirs::home_dir().unwrap().join("x"));
         assert_eq!(expand_path("%__NOPE__%\\a"), PathBuf::from(r"%__NOPE__%\a"));
+    }
+
+    #[test]
+    fn typed_paths_become_full_paths() {
+        let base = Path::new(r"C:\w\sub");
+        for (input, full) in [
+            ("..", r"C:\w"),
+            ("x", r"C:\w\sub\x"),
+            (r"..\y\", r"C:\w\y"),
+            ("C:/a/b/../c", r"C:\a\c"),
+            (r"\top", r"C:\top"),
+            ("D:", r"D:\"),
+            (r"C:\..", r"C:\"),
+        ] {
+            assert_eq!(resolve(input, base).as_os_str(), full, "{input}");
+        }
+        // 「PC」には、今のフォルダがない。
+        assert!(!resolve("x", Path::new("")).is_absolute());
+    }
+
+    #[test]
+    fn wildcards() {
+        for (name, pattern, hit) in [
+            ("a.txt", "*.txt", true),
+            ("a.txt.bak", "*.txt", false),
+            ("a.txt.bak", ".txt", true),
+            ("見積2.xlsx", "見積?.xls*", true),
+            ("見積.xlsx", "見積?.xlsx", false),
+            ("aabab", "*ab", true),
+            ("", "*", true),
+            ("abc", "a*b*d", false),
+        ] {
+            assert_eq!(name_matches(name, pattern), hit, "{name} {pattern}");
+        }
+    }
+
+    #[test]
+    fn wrong_date_format_falls_back() {
+        let now = Some(SystemTime::now());
+        for bad in ["%", "%Q", "%Y/%m/%d %"] {
+            assert_eq!(format_time(now, bad), format_time(now, DATE_FORMAT));
+        }
+        assert_eq!(format_time(now, "日付"), "日付");
+    }
+
+    #[test]
+    fn folder_total_and_digest() {
+        let d = test_dir("total");
+        std::fs::create_dir(d.join("a")).unwrap();
+        std::fs::write(d.join("a/x"), "123").unwrap();
+        std::fs::write(d.join("y"), "4").unwrap();
+        assert_eq!(total(&d, &Default::default()), Some((2, 4)));
+        assert_eq!(total(&d, &true.into()), None);
+        let l = load(&d).unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(!check(&d, true).differs(l.stamp, l.digest));
+        std::fs::write(d.join("y"), "45").unwrap();
+        assert!(!check(&d, false).differs(l.stamp, l.digest));
+        assert!(check(&d, true).differs(l.stamp, l.digest));
     }
 
     #[test]

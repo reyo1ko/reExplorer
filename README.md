@@ -9,10 +9,10 @@ VS Code のような画面構成（アクティビティバー・サイドバー
 
 ## 主な機能（v0.1）
 
-- アクティビティバー + サイドバー：エクスプローラ（ドライブ / フォルダツリー）、お気に入り、ファイル名検索
+- アクティビティバー + サイドバー：エクスプローラ（ドライブ / フォルダツリー）、お気に入り、ファイル名検索。プレビュー・更新日時などの表示・隠しファイルの切り替えも並ぶ
 - エディタ風タブ：プレビュータブ（斜体）、中クリックで閉じる、閉じたタブを開き直す
-- エディタグループの分割：右 / 下に最大 4 つ、境界はドラッグでサイズ変更
-- 右に連なるフォルダの列：フォルダを選ぶと中身が右隣に開く。3 階層まで並び、4 階層目からは親の列が左へ隠れる（← → で移動、幅はドラッグで変更）
+- 画面の分割：右 / 下に最大 4 つ（組み合わせも可）、境界はドラッグでサイズ変更
+- 右に連なるフォルダの列：フォルダを選ぶと中身が右隣に開く。3 階層まで並び、4 階層目からは上の階層を左に重ねて縮め、今いる階層の位置は動かさない（← → で移動、幅はドラッグで変更）
 - 一覧：仮想化描画、並べ替え、更新日時・種類・サイズの表示切り替え（既定は非表示）、自然順、タイプアヘッド、フィルタ
 - パンくずリスト / パスの直接入力（`%USERPROFILE%` などを展開）
 - コマンドパレット（Ctrl+Shift+P）とフォルダへ移動（Ctrl+P）
@@ -20,7 +20,7 @@ VS Code のような画面構成（アクティビティバー・サイドバー
 - ドラッグ&ドロップ（列・フォルダ・ツリーの間、Explorer などほかのアプリとの間）
 - ほかのアプリでの変更を自動で反映
 - 右クリックメニュー（項目の上 / 何もない場所）。「その他のオプション」から Windows のシェルメニューも開ける
-- プレビューパネル（画像・テキスト・Excel / PowerPoint・フォルダの中身）
+- プレビューパネル（画像・テキスト・Excel / PowerPoint・フォルダの件数と合計サイズ）
 - xlsx / pptx を [reOfficePeak](https://github.com/reyo1ko/re-office-peak) で開く（右クリックの「Office Peek で開く」）
 - ライト（既定） / ダークテーマ（左下の歯車から切り替え）、日本語 / 英語 UI、セッション復元
 
@@ -39,8 +39,8 @@ Excel / PowerPoint の描画は [reOfficePeak](https://github.com/reyo1ko/re-off
 （ビルド時に自動で取得します）。
 
 ```powershell
-git clone https://github.com/reyo1ko/reExplorer
-cd reExplorer
+git clone https://github.com/reyo1ko/re-explorer
+cd re-explorer
 rustup update stable
 cargo build --release
 ```
@@ -62,12 +62,13 @@ cargo run -p icongen
 | Ctrl+B | サイドバーの表示切替 |
 | Alt+P | プレビューパネル |
 | Ctrl+T / Ctrl+W | タブを開く / 閉じる |
-| Ctrl+\\ | 右に分割 |
+| Ctrl+\\ | 右に複製 |
 | → / ← | 右 / 左の列へ移る |
 | Alt+← / Alt+→ / Alt+↑ | 戻る / 進む / 親フォルダ |
 | Ctrl+L | パスを入力 |
 | Ctrl+F | フィルタ |
 | Ctrl+Z | 元に戻す |
+| ↑ / ↓ / Enter（検索の入力欄） | 結果を選ぶ / 場所を開く |
 | F2 / Delete / Ctrl+Shift+N | 名前の変更 / ごみ箱へ / 新しいフォルダ |
 
 全一覧は [仕様書 §5](docs/reExplorer-spec.md#5-キーボードショートカット一覧既定) にあります。
@@ -76,6 +77,9 @@ cargo run -p icongen
 
 `%APPDATA%\reExplorer\settings.json`（exe と同じフォルダに `portable.txt` を置くとポータブルモード）。
 Ctrl+, で開けます。
+
+文字の大きさは `font_size`（8〜24）で変えられます。
+開いていたウィンドウとタブは常に保存され、次の起動で元に戻ります。
 
 「Office Peek で開く」は、`reExplorer.exe` と同じフォルダの `office-peek.exe` を使います。
 別の場所にあるときは、最初に選んだ場所を `office_peek_path` に覚えます。

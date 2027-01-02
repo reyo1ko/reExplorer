@@ -18,6 +18,7 @@ const ICONS: &[(&str, &[u8])] = embed_icons![
     "file-media", "file-exe", "files", "star", "star-outline", "search", "gear",
     "chevron-right", "chevron-down", "arrow-left", "arrow-right", "arrow-up", "refresh",
     "close", "split", "eye", "pc", "home", "download", "desktop",
+    "panel-right", "details", "folder-plus", "terminal",
 ];
 
 pub struct Assets;

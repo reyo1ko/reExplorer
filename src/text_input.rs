@@ -20,7 +20,7 @@ actions!(
     text_input,
     [
         Backspace, Delete, Left, Right, SelectLeft, SelectRight, SelectAll, Home, End, SelectHome,
-        SelectEnd, Paste, Cut, Copy, Confirm, Cancel, WordLeft, WordRight,
+        SelectEnd, Paste, Cut, Copy, Undo, Confirm, Cancel, WordLeft, WordRight,
     ]
 );
 
@@ -41,6 +41,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-v", Paste, ctx),
         KeyBinding::new("ctrl-c", Copy, ctx),
         KeyBinding::new("ctrl-x", Cut, ctx),
+        KeyBinding::new("ctrl-z", Undo, ctx),
         KeyBinding::new("home", Home, ctx),
         KeyBinding::new("end", End, ctx),
         KeyBinding::new("enter", Confirm, ctx),
@@ -66,6 +67,8 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     was_focused: bool,
+    /// 書き換える前の内容（新しいものが後ろ）。Ctrl+Z で戻す。
+    history: Vec<(SharedString, Range<usize>)>,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -83,6 +86,7 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             was_focused: false,
+            history: Vec::new(),
         }
     }
 
@@ -97,7 +101,25 @@ impl TextInput {
         self.selected_range = select.map(|r| r.start.min(len)..r.end.min(len)).unwrap_or(len..len);
         self.selection_reversed = false;
         self.marked_range = None;
+        self.history.clear();
         cx.notify();
+    }
+
+    /// 書き換える前に、今の内容を控える。変換中の文字は、確定するまでで 1 回分にする。
+    fn remember(&mut self) {
+        if self.marked_range.is_none() {
+            self.history.push((self.content.clone(), self.selected_range.clone()));
+        }
+    }
+
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((content, selected)) = self.history.pop() else { return };
+        self.content = content;
+        self.selected_range = selected;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        self.changed(cx);
     }
 
     pub fn set_placeholder(&mut self, text: impl Into<SharedString>) {
@@ -209,6 +231,9 @@ impl TextInput {
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = true;
+        // 一覧の中にある入力欄では、そのまま伝えると一覧にフォーカスが移ってしまう。
+        window.focus(&self.focus_handle, cx);
+        cx.stop_propagation();
         if event.click_count >= 2 {
             self.selected_range = 0..self.content.len();
             cx.notify();
@@ -400,6 +425,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        self.remember();
         self.content = (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
@@ -422,6 +448,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        self.remember();
         self.content = (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
@@ -662,6 +689,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::confirm))

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use gpui::{Action, AnyElement, Context, Entity, Focusable, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*, px};
+use gpui::{Action, AnyElement, Context, Entity, Focusable, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Window, div, prelude::*, px};
 
 use crate::actions::{self, PaletteDown, PaletteUp};
 use crate::fs;
@@ -28,7 +28,11 @@ pub struct Palette {
     pub items: Vec<PaletteItem>,
     pub matches: Vec<usize>,
     pub selected: usize,
+    pub scroll: ScrollHandle,
 }
+
+/// 一度に並べる候補の数。
+const MAX_ROWS: usize = 200;
 
 /// あいまい一致（部分列）。一致しなければ None、小さいほど良いスコア。
 pub fn fuzzy_score(haystack: &str, needle: &str) -> Option<usize> {
@@ -76,7 +80,11 @@ impl Workspace {
                 let favorites = self.settings.favorites.iter().map(|p| (p.clone(), t("favorites")));
                 let recent = self.recent.iter().map(|p| (p.clone(), t("recent")));
                 let drives = self.tree.drives.iter().map(|d| (d.path.clone(), t("drives")));
-                for (p, kind) in favorites.chain(recent).chain(drives) {
+                let quick = crate::sidebar::quick_access().into_iter().filter_map(|(_, _, p)| Some((p?, t("quick_access"))));
+                let show_hidden = self.settings.show_hidden;
+                let inside = self.tab().entries.iter().filter(|e| e.is_dir && !e.is_drive && (show_hidden || !e.hidden));
+                let inside = inside.map(|e| (e.path.clone(), t("current_folder")));
+                for (p, kind) in favorites.chain(recent).chain(quick).chain(drives).chain(inside) {
                     if seen.insert(p.clone()) {
                         out.push(PaletteItem::Folder {
                             label: fs::display_name(&p),
@@ -97,7 +105,7 @@ impl Workspace {
             i.set_placeholder(placeholder);
             i.set_text(initial, None, cx);
         });
-        self.palette = Some(Palette { mode, matches: (0..items.len()).collect(), items, selected: 0 });
+        self.palette = Some(Palette { mode, matches: (0..items.len()).collect(), items, selected: 0, scroll: ScrollHandle::new() });
         window.focus(&self.palette_input.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -109,13 +117,14 @@ impl Workspace {
     }
 
     fn refilter_palette(&mut self, cx: &mut Context<Self>) {
+        let base = self.tab().path.clone();
         let query = self.palette_input.read(cx).text();
         let Some(p) = self.palette.as_mut() else { return };
         let q = query.trim_start_matches('>').trim().to_string();
         // 入力がフルパスなら先頭の候補にする。つながらない場所で止まらないよう、あるかどうかは選んだ後に調べる。
         if p.mode == PaletteMode::GoTo {
             p.items.retain(|i| !matches!(i, PaletteItem::Folder { detail, .. } if detail.is_empty()));
-            let candidate = fs::expand_path(&q);
+            let candidate = fs::resolve(&q, &base);
             if q.contains(['\\', '/', ':', '%', '~']) && candidate.is_absolute() {
                 p.items.insert(
                     0,
@@ -139,6 +148,7 @@ impl Workspace {
         scored.sort_by_key(|&(i, s)| (s, i));
         p.matches = scored.into_iter().map(|(i, _)| i).collect();
         p.selected = 0;
+        p.scroll.scroll_to_item(0);
         cx.notify();
     }
 
@@ -165,14 +175,16 @@ impl Workspace {
     pub fn palette_up(&mut self, _: &PaletteUp, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.palette.as_mut() {
             p.selected = p.selected.saturating_sub(1);
+            p.scroll.scroll_to_item(p.selected);
             cx.notify();
         }
     }
 
     pub fn palette_down(&mut self, _: &PaletteDown, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.palette.as_mut() {
-            if p.selected + 1 < p.matches.len() {
+            if p.selected + 1 < p.matches.len().min(MAX_ROWS) {
                 p.selected += 1;
+                p.scroll.scroll_to_item(p.selected);
             }
             cx.notify();
         }
@@ -203,7 +215,7 @@ impl Workspace {
         let rows: Vec<AnyElement> = p
             .matches
             .iter()
-            .take(200)
+            .take(MAX_ROWS)
             .enumerate()
             .map(|(row, &ix)| {
                 let selected = row == p.selected;
@@ -214,6 +226,7 @@ impl Workspace {
                     .gap_2()
                     .px_3()
                     .h(px(26.))
+                    .flex_none()
                     .rounded_sm()
                     .when(selected, |d| d.bg(th.selection))
                     .hover(|d| d.bg(th.hover))
@@ -260,7 +273,7 @@ impl Workspace {
                         .shadow_lg()
                         .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
                         .child(crate::ui::input_box(self.palette_input.clone(), true))
-                        .child(div().id("palette-list").flex().flex_col().overflow_y_scroll().children(rows)),
+                        .child(div().id("palette-list").flex().flex_col().min_h_0().overflow_y_scroll().track_scroll(&p.scroll).children(rows)),
                 )
                 .into_any_element(),
         )

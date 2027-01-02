@@ -2,6 +2,9 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gpui::{AnyElement, Context, ImgResourceLoader, ObjectFit, Resource, Task, Window, div, img, prelude::*, px};
 use encoding_rs::{CoderResult, SHIFT_JIS, UTF_16BE};
@@ -23,10 +26,13 @@ pub enum PreviewContent {
     Loading,
     Image(PathBuf),
     Text { text: String, truncated: bool },
-    Folder { count: usize, names: Vec<String> },
+    /// 直下の数と、中全体のファイルの数と大きさ（数え終わるまでは None）。
+    Folder { folders: usize, files: usize, total: Option<(u64, u64)> },
     Office(OfficeDoc),
     Info,
     Unsupported,
+    /// クラウド上にだけあるファイル。頼まれるまで読まない。
+    Cloud,
 }
 
 #[derive(Default)]
@@ -35,6 +41,8 @@ pub struct PreviewState {
     pub content: PreviewContent,
     pub task: Option<Task<()>>,
     pub office: Option<OfficeEngine>,
+    /// フォルダの大きさを数えるのをやめさせる。
+    cancel: Arc<AtomicBool>,
 }
 
 fn decode_text(bytes: &[u8]) -> Option<String> {
@@ -70,10 +78,9 @@ fn decode_shift_jis(bytes: &[u8]) -> Option<String> {
 fn load(entry: &Entry) -> PreviewContent {
     if entry.is_dir {
         return match fs::read_dir(&entry.path) {
-            Ok(mut items) => {
-                fs::sort_entries(&mut items, fs::SortKey::Name, true);
-                let count = items.len();
-                PreviewContent::Folder { count, names: items.into_iter().take(50).map(|e| e.name).collect() }
+            Ok(items) => {
+                let folders = items.iter().filter(|e| e.is_dir).count();
+                PreviewContent::Folder { folders, files: items.len() - folders, total: None }
             }
             Err(_) => PreviewContent::Info,
         };
@@ -110,9 +117,9 @@ impl Workspace {
         if !self.settings.preview_visible {
             return;
         }
-        let entry = self.tab().cursor_entry().cloned();
+        let entry = self.tab().target_entry().cloned();
         let same = match (&self.preview.entry, &entry) {
-            (Some(a), Some(b)) => a.path == b.path && a.modified == b.modified,
+            (Some(a), Some(b)) => a.path == b.path && a.modified == b.modified && a.cloud == b.cloud,
             (None, None) => true,
             _ => false,
         };
@@ -130,12 +137,24 @@ impl Workspace {
             self.preview.content = PreviewContent::Info;
             return;
         }
+        if entry.cloud {
+            // 読むとダウンロードが始まるので、選んだだけでは開かない。
+            self.preview.content = PreviewContent::Cloud;
+            self.preview.task = None;
+            return;
+        }
+        self.start_preview(entry, cx);
+    }
+
+    fn start_preview(&mut self, entry: Entry, cx: &mut Context<Self>) {
         if office::is_office(&entry) {
             self.start_office_preview(&entry, cx);
             return;
         }
         self.preview.content = PreviewContent::Loading;
         let bg = cx.background_executor().clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.preview.cancel = cancel.clone();
         self.preview.task = Some(cx.spawn(async move |this, cx| {
             let e = entry.clone();
             let content = bg.spawn(async move { load(&e) }).await;
@@ -145,11 +164,27 @@ impl Workspace {
                     cx.notify();
                 }
             });
+            if !entry.is_dir {
+                return;
+            }
+            // 矢印キーで通り過ぎるだけのフォルダは数えない。
+            bg.timer(Duration::from_millis(300)).await;
+            let path = entry.path.clone();
+            let sum = bg.spawn(async move { fs::total(&path, &cancel) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.preview.entry.as_ref().is_some_and(|x| x.path == entry.path)
+                    && let PreviewContent::Folder { total, .. } = &mut this.preview.content
+                {
+                    *total = sum;
+                    cx.notify();
+                }
+            });
         }));
     }
 
     /// 表示中の資料と画像を手放す。画像は gpui が覚え続けるので、明示して消す。
     pub fn release_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview.cancel.store(true, Ordering::Relaxed);
         self.close_office_preview(cx);
         if let PreviewContent::Image(path) = &self.preview.content {
             let source = Resource::Path(path.as_path().into());
@@ -198,6 +233,34 @@ impl Workspace {
             PreviewContent::Office(_) => self.render_office_preview(window, cx),
             PreviewContent::Info => div().into_any_element(),
             PreviewContent::Unsupported => muted(t("preview_binary")),
+            PreviewContent::Cloud => div()
+                .p_4()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_3()
+                .text_color(th.fg_muted)
+                .child(t("preview_cloud"))
+                .child(
+                    div()
+                        .id("preview-download")
+                        .px_3()
+                        .py_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(th.input_border)
+                        .text_color(th.fg)
+                        .hover(|d| d.bg(th.hover))
+                        .cursor_pointer()
+                        .child(t("preview_download"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(entry) = this.preview.entry.clone() {
+                                this.start_preview(entry, cx);
+                                cx.notify();
+                            }
+                        })),
+                )
+                .into_any_element(),
             PreviewContent::Image(p) => div()
                 .flex_1()
                 .p_2()
@@ -216,16 +279,33 @@ impl Workspace {
                 .child(text.clone())
                 .when(*truncated, |d| d.child(div().pt_2().text_color(th.fg_muted).child(t("preview_truncated"))))
                 .into_any_element(),
-            PreviewContent::Folder { count, names } => div()
-                .id("preview-folder")
-                .flex_1()
-                .overflow_y_scroll()
-                .p_3()
-                .flex()
-                .flex_col()
-                .child(div().pb_2().text_color(th.fg_muted).child(format!("{count} {}", t("preview_folder_items"))))
-                .children(names.iter().map(|n| div().truncate().text_color(th.fg).child(n.clone())))
-                .into_any_element(),
+            // 中身の一覧は右の列に出るので、ここでは数と大きさを見せる。
+            PreviewContent::Folder { folders, files, total } => {
+                let (count, size) = match total {
+                    Some((n, bytes)) => (n.to_string(), fs::format_size(*bytes)),
+                    None => (t("counting").to_string(), t("counting").to_string()),
+                };
+                let rows = [
+                    ("folder_folders", folders.to_string()),
+                    ("folder_files", files.to_string()),
+                    ("folder_total_files", count),
+                    ("folder_total_size", size),
+                ];
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(rows.map(|(key, value)| {
+                        div()
+                            .flex()
+                            .justify_between()
+                            .gap_3()
+                            .child(div().text_color(th.fg_muted).child(t(key)))
+                            .child(div().text_color(th.fg).child(value))
+                    }))
+                    .into_any_element()
+            }
         };
 
         div()

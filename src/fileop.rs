@@ -50,6 +50,23 @@ impl Undo {
             Undo::Recycle(paths) => paths.iter().filter_map(parent).collect(),
         }
     }
+
+    /// まだ取り消せる分。取り消しが済んだものや、ほかで消されたものは除く。
+    pub fn remaining(&self) -> Option<Undo> {
+        let there = |p: &Path| !p.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let mut left = self.clone();
+        let empty = match &mut left {
+            Undo::MoveBack(pairs) | Undo::Restore(pairs) => {
+                pairs.retain(|(now, _)| there(now));
+                pairs.is_empty()
+            }
+            Undo::Recycle(paths) => {
+                paths.retain(|p| there(p));
+                paths.is_empty()
+            }
+        };
+        (!empty).then_some(left)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -57,6 +74,8 @@ pub struct Done {
     /// 途中で取り消された。
     pub aborted: bool,
     pub undo: Option<Undo>,
+    /// コピーや移動でできたもの。
+    pub made: Vec<PathBuf>,
 }
 
 /// 専用のスレッドで `work` を動かし、結果を待てるようにする。
@@ -76,6 +95,11 @@ pub fn spawn<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'stati
 
 /// 操作を行う。呼び出し元のスレッドを止めるので `spawn` の中で呼ぶ。
 pub fn run(owner: Option<isize>, op: &FileOp) -> Result<Done> {
+    let (FileOp::Copy { from, .. } | FileOp::Move { from, .. } | FileOp::Recycle(from) | FileOp::Delete { paths: from, .. }) = op;
+    // シェルは、ドライブを渡すと中身をすべて消してしまう。
+    if from.iter().any(|f| f.parent().is_none()) {
+        bail!("{}", crate::i18n::t("not_for_drives"));
+    }
     let keep_undo = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
     let mut flags = match op {
         FileOp::Copy { .. } | FileOp::Move { .. } => keep_undo,
@@ -111,6 +135,10 @@ pub fn run(owner: Option<isize>, op: &FileOp) -> Result<Done> {
     }
     let (aborted, made) = perform(owner, flags, &steps)?;
 
+    let now = match op {
+        FileOp::Copy { .. } | FileOp::Move { .. } => made.iter().map(|(_, now)| now.clone()).collect(),
+        _ => Vec::new(),
+    };
     // 同じ名前のものがあった先は、統合や上書きが済んでいて元に戻せない。取り消しの対象から外す。
     let pairs: Vec<(PathBuf, PathBuf)> =
         made.into_iter().filter(|(_, now)| !taken.iter().any(|t| crate::tab::same_path(t, now))).collect();
@@ -121,16 +149,14 @@ pub fn run(owner: Option<isize>, op: &FileOp) -> Result<Done> {
         FileOp::Recycle(_) => Some(Undo::Restore(pairs.into_iter().map(|(was, now)| (now, was)).collect())),
         FileOp::Delete { .. } => None,
     };
-    Ok(Done { aborted, undo })
+    Ok(Done { aborted, undo, made: now })
 }
 
 /// 操作を取り消す。戻り値は、途中でやめたら false。
 pub fn undo(owner: Option<isize>, undo: &Undo) -> Result<bool> {
-    match undo {
-        Undo::Recycle(paths) => {
-            let left: Vec<PathBuf> = paths.iter().filter(|p| p.symlink_metadata().is_ok()).cloned().collect();
-            Ok(left.is_empty() || !run(owner, &FileOp::Recycle(left))?.aborted)
-        }
+    let Some(undo) = undo.remaining() else { bail!("{}", crate::i18n::t("undo_gone")) };
+    match &undo {
+        Undo::Recycle(paths) => Ok(!run(owner, &FileOp::Recycle(paths.clone()))?.aborted),
         Undo::MoveBack(pairs) | Undo::Restore(pairs) => {
             // 戻す先に別のものがあるときは、上書きせずに何もしない。
             for (now, was) in pairs {
@@ -499,6 +525,21 @@ mod tests {
         assert!(undone(u).unwrap());
         assert_eq!(fs::read_to_string(d.join("f/x.txt")).unwrap(), "x");
         assert_eq!(fs::read_to_string(d.join("y.txt")).unwrap(), "y");
+    }
+
+    /// 実際に消えるものがない、存在しないドライブで確かめる。
+    #[test]
+    fn drives_are_refused() {
+        let drive = ('E'..='Z').map(|c| PathBuf::from(format!("{c}:\\"))).find(|p| !p.exists()).unwrap();
+        let (from, to) = (vec![drive], std::env::temp_dir());
+        for op in [
+            FileOp::Recycle(from.clone()),
+            FileOp::Delete { paths: from.clone(), confirm: false },
+            FileOp::Move { from: from.clone(), to: to.clone() },
+            FileOp::Copy { from, to },
+        ] {
+            assert_eq!(run(None, &op).unwrap_err().to_string(), crate::i18n::t("not_for_drives"));
+        }
     }
 
     #[test]

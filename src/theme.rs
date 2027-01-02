@@ -14,8 +14,12 @@ pub struct Theme {
     pub activity_active: Hsla,
     pub tab_bar_bg: Hsla,
     pub tab_active_bg: Hsla,
-    /// タブどうしと、分割した画面の境界。
+    /// タブどうしの境界と、分割した画面の縁。
     pub tab_border: Hsla,
+    /// 分割した画面の間の帯。
+    pub split_gap: Hsla,
+    /// 1 つのタブの中で連なる列の境界。分割の境界と見分けられるよう、細く薄くする。
+    pub column_border: Hsla,
     pub tab_inactive_fg: Hsla,
     pub status_bg: Hsla,
     pub status_fg: Hsla,
@@ -54,6 +58,8 @@ fn dark() -> Theme {
         tab_bar_bg: c(0x181818),
         tab_active_bg: c(0x1f1f1f),
         tab_border: c(0x3c3c3c),
+        split_gap: c(0x0c0c0c),
+        column_border: c(0x303030),
         tab_inactive_fg: c(0x9d9d9d),
         status_bg: c(0x181818),
         status_fg: c(0xcccccc),
@@ -89,6 +95,8 @@ fn light() -> Theme {
         tab_bar_bg: c(0xececec),
         tab_active_bg: c(0xffffff),
         tab_border: c(0xb8b8b8),
+        split_gap: c(0xdadada),
+        column_border: c(0xdedede),
         tab_inactive_fg: c(0x616161),
         status_bg: c(0xf8f8f8),
         status_fg: c(0x3b3b3b),

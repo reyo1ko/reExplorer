@@ -22,6 +22,9 @@ pub struct Settings {
     pub show_hidden: bool,
     /// 一覧に更新日時・種類・サイズの列を出す。
     pub show_details: bool,
+    /// 新しく開くタブの並び順（"name" | "modified" | "kind" | "size"）。並べ替えるたびに覚える。
+    pub sort_by: String,
+    pub sort_ascending: bool,
     /// 右に連なる列の幅（更新日時などを除いた、名前の部分）。0 なら 3 階層分がちょうど並ぶ幅。
     pub column_width: f32,
     pub sidebar_visible: bool,
@@ -47,12 +50,14 @@ impl Default for Settings {
             font_size: 13.0,
             show_hidden: false,
             show_details: false,
+            sort_by: "name".into(),
+            sort_ascending: true,
             column_width: 0.0,
             sidebar_visible: true,
             sidebar_width: 260.0,
             preview_visible: false,
             preview_width: 360.0,
-            date_format: "%Y/%m/%d %H:%M".into(),
+            date_format: crate::fs::DATE_FORMAT.into(),
             favorites: Vec::new(),
             restore_session: true,
             confirm_permanent_delete: true,
@@ -61,17 +66,21 @@ impl Default for Settings {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// ウィンドウ 1 つ分の状態。ファイルには 1 つ目のウィンドウを書き、残りを `others` に入れる。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
     pub window: Option<[f32; 4]>,
+    pub maximized: bool,
     pub vertical_split: bool,
     pub groups: Vec<SessionGroup>,
     pub active_group: usize,
     pub recent: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<Session>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionGroup {
     /// 各タブの左端の列のフォルダ。
@@ -80,13 +89,18 @@ pub struct SessionGroup {
     pub columns: Vec<PathBuf>,
     pub active: usize,
     pub weight: f32,
+    /// 前のグループと同じ区画に重ねているか。`inner` は、その区画の中での大きさの比。
+    pub joined: bool,
+    pub inner: f32,
 }
 
 /// 設定フォルダ。exe の横に portable.txt があれば exe のフォルダを使う。
 pub fn config_dir() -> PathBuf {
     if cfg!(test) {
-        // テストで本物の設定に触れない。
-        return std::env::temp_dir().join(format!("reExplorer-test-{}-config", std::process::id()));
+        // テストで本物の設定に触れない。並んで動くテストどうしでも分ける。
+        return std::env::temp_dir()
+            .join(format!("reExplorer-test-{}-config", std::process::id()))
+            .join(format!("{:?}", std::thread::current().id()).replace(['(', ')'], ""));
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -191,11 +205,56 @@ impl Settings {
 }
 
 impl Session {
-    pub fn load() -> Self {
-        load_json(&session_path())
+    /// 前回開いていたウィンドウ。なければ空。
+    pub fn load_all() -> Vec<Self> {
+        Self::split(load_json(&session_path()))
     }
-    pub fn save(&self) {
-        save_json(&session_path(), self);
+
+    fn split(mut first: Self) -> Vec<Self> {
+        let others = std::mem::take(&mut first.others);
+        std::iter::once(first).chain(others).collect()
+    }
+
+    fn join(windows: &[Self]) -> Option<Self> {
+        let (first, others) = windows.split_first()?;
+        Some(Self { others: others.to_vec(), ..first.clone() })
+    }
+}
+
+/// 開いているウィンドウの状態。変わるたびにファイルへ書き、アプリが突然終わっても続きから始められるようにする。
+#[derive(Default)]
+pub struct OpenWindows(Vec<(gpui::WindowId, Session)>);
+
+impl gpui::Global for OpenWindows {}
+
+impl OpenWindows {
+    /// 最近開いた場所。新しいウィンドウに引き継ぐ。
+    pub fn recent(&self) -> Vec<PathBuf> {
+        self.0.first().map(|(_, s)| s.recent.clone()).unwrap_or_default()
+    }
+
+    pub fn update(&mut self, id: gpui::WindowId, session: Session) {
+        match self.0.iter_mut().find(|(i, _)| *i == id) {
+            Some((_, old)) if *old == session => return,
+            Some((_, old)) => *old = session,
+            None => self.0.push((id, session)),
+        }
+        self.write();
+    }
+
+    /// ウィンドウを閉じた。最後の 1 つなら、次に続きから始めるために残す。
+    pub fn close(&mut self, id: gpui::WindowId) {
+        if self.0.iter().any(|(i, _)| *i != id) {
+            self.0.retain(|(i, _)| *i != id);
+            self.write();
+        }
+    }
+
+    fn write(&self) {
+        let windows: Vec<Session> = self.0.iter().map(|(_, s)| s.clone()).collect();
+        if let Some(all) = Session::join(&windows) {
+            save_json(&session_path(), &all);
+        }
     }
 }
 
@@ -233,6 +292,17 @@ mod tests {
         // 変えていないウィンドウが最後に保存しても、古い値に戻さない。
         a.sync(&p, true);
         assert_eq!(open(&p).favorites.len(), 1);
+    }
+
+    #[test]
+    fn all_windows_come_back() {
+        let window = |w: f32| Session { window: Some([0., 0., w, 500.]), maximized: w > 900., ..Default::default() };
+        let windows = [window(800.), window(1000.), window(700.)];
+        let text = serde_json::to_string(&Session::join(&windows).unwrap()).unwrap();
+        assert_eq!(Session::split(serde_json::from_str(&text).unwrap()), windows);
+        // 前の版のファイルは、ウィンドウ 1 つとして読む。
+        let old = Session::split(serde_json::from_str(r#"{"window":[1,2,800,600],"recent":["C:\\x"]}"#).unwrap());
+        assert_eq!((old.len(), old[0].recent.len()), (1, 1));
     }
 
     #[test]

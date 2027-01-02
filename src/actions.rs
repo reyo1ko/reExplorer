@@ -22,12 +22,15 @@ actions!(
         NewFile, Undo, CopyPath, Properties, OpenTerminal, OpenInExplorer, AddFavorite, ContextMenu,
         // パレット
         PaletteUp, PaletteDown,
+        // 検索
+        SearchUp, SearchDown,
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
     let ws = Some("Workspace");
-    let list = Some("FileList");
+    // 名前の変更と絞り込みの入力欄は一覧の中にある。文字を打っている間に、一覧の操作が効いてはいけない。
+    let list = Some("FileList && !TextInput");
     let pal = Some("Palette");
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-p", CommandPalette, ws),
@@ -101,6 +104,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", PaletteUp, pal),
         KeyBinding::new("down", PaletteDown, pal),
         KeyBinding::new("escape", Escape, pal),
+        // 絞り込みながら、一覧の選択を動かす。
+        KeyBinding::new("up", SelectUp, Some("Filter")),
+        KeyBinding::new("down", SelectDown, Some("Filter")),
+        // 検索（入力欄にフォーカスを置いたまま結果を選ぶ）
+        KeyBinding::new("up", SearchUp, Some("Search")),
+        KeyBinding::new("down", SearchDown, Some("Search")),
     ]);
 }
 

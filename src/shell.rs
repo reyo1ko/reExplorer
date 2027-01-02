@@ -3,30 +3,98 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
+use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT, WAIT_ABANDONED_0, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, IDataObject};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0,
+    TYMED_HGLOBAL,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData, GetClipboardSequenceNumber,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT, IDropSource};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMF_CANRENAME, CMF_NORMAL, CMINVOKECOMMANDINFO, DROPFILES, DragQueryFileW, GCS_VERBA, HDROP, IContextMenu,
+    CFSTR_DROPDESCRIPTION, CMF_CANRENAME, CMF_NORMAL, CMINVOKECOMMANDINFO, DROPDESCRIPTION, DROPFILES, DROPIMAGE_COPY,
+    DROPIMAGE_INVALID, DROPIMAGE_MOVE, DROPIMAGE_NONE, DragQueryFileW, GCS_VERBA, HDROP, IContextMenu,
     IShellFolder, ILFindLastID, SHBindToParent, SHDoDragDrop, SHOP_FILEPATH,
     SHObjectProperties, SHParseDisplayName, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, GetCursorPos, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
+    ASFW_ANY, AllowSetForegroundWindow, CreatePopupMenu, DestroyMenu, GetCursorPos, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenuEx,
 };
 use windows::core::{HSTRING, PCSTR, PCWSTR, PSTR, w};
+
+/// このアプリが、すでに動いているか。
+pub enum Instance {
+    /// 最初の 1 つ。後から起動されるたびに知らせが届く。
+    First(UnboundedReceiver<Call>),
+    /// 動いているほうに、ウィンドウを開いてもらった。
+    Handed,
+    /// 動いているほうから返事がないので、別に動く。
+    Alone,
+}
+
+/// 後から起動されたアプリからの呼び出し。
+pub struct Call(isize);
+
+impl Call {
+    /// ウィンドウを開いたことを伝える。
+    pub fn done(self) {
+        unsafe { _ = SetEvent(HANDLE(self.0 as _)) };
+    }
+}
+
+/// 同じ設定フォルダを使うアプリのうち、最初の 1 つになるか、動いているほうを呼ぶ。
+pub fn claim_instance(config: &Path) -> Instance {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    config.to_string_lossy().to_lowercase().hash(&mut h);
+    let name = |kind: &str| HSTRING::from(format!("Local\\reExplorer-{kind}-{:016x}", h.finish()));
+    unsafe {
+        let (Ok(owner), Ok(call), Ok(opened)) = (
+            CreateMutexW(None, false, &name("owner")),
+            CreateEventW(None, false, false, &name("call")),
+            CreateEventW(None, false, false, &name("opened")),
+        ) else {
+            return Instance::Alone;
+        };
+        // 相手が終わると owner が空く。終わりかけの相手を呼んでしまっても、そのときは自分が最初の 1 つになる。
+        let mut free = WaitForSingleObject(owner, 0);
+        if free == WAIT_TIMEOUT {
+            let _ = ResetEvent(opened);
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = SetEvent(call);
+            free = match WaitForMultipleObjects(&[opened, owner], false, 5000) {
+                WAIT_OBJECT_0 => return Instance::Handed,
+                r if r.0 == WAIT_OBJECT_0.0 + 1 || r.0 == WAIT_ABANDONED_0.0 + 1 => WAIT_OBJECT_0,
+                _ => return Instance::Alone,
+            };
+            let _ = ResetEvent(call);
+        }
+        if free != WAIT_OBJECT_0 && free != WAIT_ABANDONED_0 {
+            return Instance::Alone;
+        }
+        // owner は閉じずに持ち続け、アプリが終わるときに空ける。
+        let (call, opened) = (call.0 as isize, opened.0 as isize);
+        let (tx, rx) = unbounded();
+        std::thread::spawn(move || {
+            while WaitForSingleObject(HANDLE(call as _), INFINITE) == WAIT_OBJECT_0 && tx.unbounded_send(Call(opened)).is_ok() {}
+        });
+        Instance::First(rx)
+    }
+}
 
 /// はい・いいえを尋ねる。専用のスレッドから呼ぶ。
 pub fn confirm(owner: Option<isize>, message: &str) -> bool {
@@ -146,16 +214,15 @@ pub fn open_in_explorer(path: &Path, select: Option<&Path>) {
     }
 }
 
-pub fn open_terminal(dir: &Path) {
+/// 場所は引数ではなく作業フォルダで渡す。Windows Terminal は引数の `;` を区切りと見なし、
+/// 続く文字を別のコマンドとして実行してしまう。
+pub fn open_terminal(dir: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_CONSOLE: u32 = 0x10;
-    let wt = std::process::Command::new("wt.exe").arg("-d").arg(dir).spawn();
-    if wt.is_err() {
-        let _ = std::process::Command::new("powershell.exe")
-            .current_dir(dir)
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn();
+    if std::process::Command::new("wt.exe").args(["-d", "."]).current_dir(dir).spawn().is_err() {
+        std::process::Command::new("powershell.exe").current_dir(dir).creation_flags(CREATE_NEW_CONSOLE).spawn()?;
     }
+    Ok(())
 }
 
 pub fn show_properties(window_hwnd: Option<isize>, path: &Path) {
@@ -308,6 +375,60 @@ fn bind(paths: &[PathBuf]) -> Result<(IShellFolder, Vec<Pidl>)> {
     }
 }
 
+thread_local! {
+    /// このアプリが始めたドラッグの中身。
+    static DRAGGED: std::cell::RefCell<Option<IDataObject>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 落とすとどうなるか。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DropKind {
+    Copy,
+    Move,
+    /// 落とせないか、落としても何も起きない。
+    None,
+}
+
+/// このアプリが始めたドラッグなら、カーソルの横に Windows が出す説明を差し替えて true を返す。
+/// gpui はいつも「コピー」と答えるので、そのままでは移動のときも「コピー」と出る。
+/// `message` の `%1` には `insert` が入る。`what` が None なら、落とす先のアプリに任せる状態に戻す。
+pub fn describe_drop(what: Option<(DropKind, &str, &str)>) -> bool {
+    let Some(data) = DRAGGED.with_borrow(Clone::clone) else { return false };
+    let mut text = DROPDESCRIPTION { r#type: DROPIMAGE_INVALID, ..Default::default() };
+    if let Some((kind, message, insert)) = what {
+        text.r#type = match kind {
+            DropKind::Copy => DROPIMAGE_COPY,
+            DropKind::Move => DROPIMAGE_MOVE,
+            DropKind::None => DROPIMAGE_NONE,
+        };
+        let fill = |s: &str| {
+            let mut out = [0u16; 260];
+            // 最後の 1 つは終わりの印に残す。
+            s.encode_utf16().take(259).zip(&mut out).for_each(|(c, o)| *o = c);
+            out
+        };
+        (text.szMessage, text.szInsert) = (fill(message), fill(insert));
+    }
+    unsafe {
+        let bytes = std::slice::from_raw_parts(&text as *const _ as *const u8, std::mem::size_of_val(&text));
+        let Ok(memory) = alloc_global(bytes) else { return false };
+        let format = FORMATETC {
+            cfFormat: RegisterClipboardFormatW(CFSTR_DROPDESCRIPTION) as u16,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let medium =
+            STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: memory }, pUnkForRelease: Default::default() };
+        let set = data.SetData(&format, &medium, true).is_ok();
+        if !set {
+            let _ = GlobalFree(Some(memory));
+        }
+        set
+    }
+}
+
 /// `paths`（同じフォルダ内）をつかんで、ほかのアプリやこのアプリに落とせるようにする。
 /// ボタンを離すまで戻らない。このアプリに落としたときは、gpui のファイルのドロップとして届く。
 pub fn drag_files(owner: Option<isize>, paths: &[PathBuf]) -> Result<()> {
@@ -319,14 +440,18 @@ pub fn drag_files(owner: Option<isize>, paths: &[PathBuf]) -> Result<()> {
         let children: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| ILFindLastID(p.0) as *const _).collect();
         let data: IDataObject = folder.GetUIObjectOf(hwnd(owner), &children, None)?;
         let allowed = DROPEFFECT(DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
-        SHDoDragDrop(Some(hwnd(owner)), &data, None::<&IDropSource>, allowed)?;
+        DRAGGED.set(Some(data.clone()));
+        let result = SHDoDragDrop(Some(hwnd(owner)), &data, None::<&IDropSource>, allowed);
+        DRAGGED.set(None);
+        result?;
     }
     Ok(())
 }
 
-/// (Ctrl, Shift) が押されているか。ドロップの通知には含まれないので、直接調べる。
+/// (Ctrl, Shift) が今押されているか。ドロップの通知には含まれないので、直接調べる。
+/// ほかのアプリからのドラッグ中はこのアプリにキーの通知が来ないので、キーボードそのものの状態を見る。
 pub fn modifier_keys() -> (bool, bool) {
-    unsafe { (GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_SHIFT.0 as i32) < 0) }
+    unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) < 0, GetAsyncKeyState(VK_SHIFT.0 as i32) < 0) }
 }
 
 /// 選択項目（同じフォルダ内）に対して Windows のコンテキストメニューを表示する。

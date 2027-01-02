@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
     Action, AnyElement, ClickEvent, Context, Keystroke, MouseButton, MouseMoveEvent, Pixels, Point, SharedString, Window,
@@ -14,8 +15,10 @@ use crate::i18n::t;
 use crate::office;
 use crate::shell;
 use crate::theme::theme;
-use crate::ui::ROW_H;
 use crate::workspace::{MAX_GROUPS, Workspace};
+
+/// メニューが開いているか。開いている間は、メニューに重ならないようツールチップを隠す。
+pub static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 pub type MenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
 
@@ -53,7 +56,7 @@ impl MenuItem {
         self
     }
 
-    fn enabled(mut self, enabled: bool) -> Self {
+    pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
@@ -157,6 +160,7 @@ impl Workspace {
     pub fn render_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let owner = self.menu_owner();
         self.menu.take_if(|m| m.owner != owner);
+        MENU_OPEN.store(self.menu.is_some(), Ordering::Relaxed);
         let menu = self.menu.as_ref()?;
         let th = theme();
         let has_checks = menu.items.iter().any(|i| i.checked);
@@ -288,7 +292,7 @@ impl Workspace {
                 MenuItem::new(t("menu_open_right"), move |this, w, cx| this.split_with(right.clone(), false, w, cx))
                     .enabled(self.groups.len() < MAX_GROUPS),
             );
-            items.push(MenuItem::new(t("cmd_terminal"), move |_, _, _| shell::open_terminal(&dir)));
+            items.push(MenuItem::new(t("cmd_terminal"), move |this, _, cx| this.terminal_at(&dir, cx)));
             items.push(MenuItem::new(t("menu_add_favorite"), move |this, _, cx| this.add_favorite(fav.clone(), cx)));
         }
         items.extend([
@@ -367,7 +371,7 @@ impl Workspace {
             MenuItem::new(t("menu_show_details"), |this, w, cx| this.toggle_details(&ToggleDetails, w, cx))
                 .checked(self.settings.show_details),
             MenuItem::new(t("cmd_refresh"), |this, w, cx| this.refresh(&Refresh, w, cx)).hint(keys(&Refresh)),
-            MenuItem::new(t("menu_split_right"), |this, w, cx| this.split(false, w, cx))
+            MenuItem::new(t("cmd_split_right"), |this, w, cx| this.split(false, w, cx))
                 .hint(keys(&SplitRight))
                 .enabled(self.groups.len() < MAX_GROUPS)
                 .separated(),
@@ -393,7 +397,7 @@ impl Workspace {
         let pos = {
             let state = tab.scroll.0.borrow();
             let bounds = state.base_handle.bounds();
-            let y = row.map_or(px(0.), |r| state.base_handle.offset().y + px(ROW_H) * (r as f32 + 1.));
+            let y = row.map_or(px(0.), |r| state.base_handle.offset().y + px(self.row_h()) * (r as f32 + 1.));
             bounds.origin + point(px(34.), y.max(px(0.)).min(bounds.size.height))
         };
         if has_selection {
